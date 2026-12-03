@@ -72,7 +72,7 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 pub use self::registration::wait_for_datanode_registration;
-pub use self::transport::DatanodeRpcStats;
+pub use self::transport::{DatanodeRpcStats, GetFlightInfoFault, RecordedBatchEstimateRpc};
 use crate::cluster::transport::{ActiveDoGet, build_datanode_clients, create_datanode_client};
 use crate::test_util::{
     self, FileDirGuard, StorageType, TestGuard, create_datanode_opts,

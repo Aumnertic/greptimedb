@@ -12,46 +12,77 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use api::v1::health_check_server::HealthCheckServer;
 use api::v1::region::region_server::RegionServer;
 use arrow_flight::flight_service_server::FlightServiceServer;
+use arrow_flight::{FlightData, FlightDescriptor, FlightInfo, PutResult, Ticket};
+use async_trait::async_trait;
 use client::Client;
 use client::client_manager::NodeClients;
 use common_grpc::channel_manager::ChannelManager;
 use common_meta::DatanodeId;
 use common_meta::peer::Peer;
+use common_query::request::BatchScanEstimateWireRequest;
 use common_runtime::Builder as RuntimeBuilder;
 use common_runtime::runtime::BuilderBuild;
 use datanode::config::DatanodeOptions;
 use datanode::datanode::Datanode;
 use hyper_util::rt::TokioIo;
+use prost::Message;
 use servers::grpc::HealthCheckHandler;
-use servers::grpc::flight::FlightCraftWrapper;
+use servers::grpc::flight::{FlightCraft, FlightCraftWrapper, TonicStream};
 use servers::grpc::region_server::RegionServerRequestHandler;
+use store_api::storage::RegionId;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tonic::codec::CompressionEncoding;
 use tonic::transport::Server;
 use tonic::transport::server::Connected;
+use tonic::{Request as TonicRequest, Response as TonicResponse, Status as TonicStatus, Streaming};
 use tower::{Layer, Service, service_fn};
 
 use crate::test_util;
 
-/// Flight `DoGet` requests sent to a datanode over its network address (see
-/// [`crate::cluster::GreptimeDbClusterBuilder::with_real_datanode_grpc_addr`]). In-process duplex requests are not
-/// counted. Request totals are per datanode; active and peak counts are shared by all datanode
+/// Recorded Flight `GetFlightInfo` batch scan estimate request on a datanode TCP listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedBatchEstimateRpc {
+    pub table_id: u32,
+    pub region_ids: Vec<RegionId>,
+}
+
+/// Optional fault injected on Flight `GetFlightInfo` on a datanode TCP listener.
+#[derive(Debug, Clone, Default)]
+pub enum GetFlightInfoFault {
+    #[default]
+    None,
+    /// Returns `Status::unimplemented(...)` (simulating an older datanode).
+    Unimplemented { table_id_filter: Option<u32> },
+    /// Sleeps for `delay` before delegating (simulating a slow/stalled datanode).
+    Delay {
+        delay: Duration,
+        table_id_filter: Option<u32>,
+    },
+}
+
+/// Flight `DoGet` and `GetFlightInfo` requests sent to a datanode over TCP.
+/// Request totals are per datanode. Active and peak `DoGet` counts are shared by all datanode
 /// listeners in the cluster. By default, the frontend uses duplex, but it can opt into TCP with
 /// [`crate::cluster::GreptimeDbClusterBuilder::with_frontend_real_datanode_grpc`].
 #[derive(Debug, Default)]
 pub struct DatanodeRpcStats {
     do_get_requests: AtomicUsize,
+    get_flight_info_requests: AtomicUsize,
+    estimate_batches: Mutex<Vec<RecordedBatchEstimateRpc>>,
+    do_get_query_extensions: Mutex<Vec<BTreeMap<String, String>>>,
+    get_flight_info_fault: Mutex<GetFlightInfoFault>,
     active: Arc<Mutex<ActiveDoGet>>,
 }
 
@@ -86,6 +117,33 @@ impl DatanodeRpcStats {
     /// The total number of Flight `DoGet` requests received over TCP.
     pub fn requests(&self) -> usize {
         self.do_get_requests.load(Ordering::Relaxed)
+    }
+
+    /// The total number of Flight `GetFlightInfo` requests received over TCP.
+    pub fn get_flight_info_requests(&self) -> usize {
+        self.get_flight_info_requests.load(Ordering::Relaxed)
+    }
+
+    /// Decoded batch scan estimation payloads received over TCP `GetFlightInfo`.
+    pub fn estimate_batches(&self) -> Vec<RecordedBatchEstimateRpc> {
+        self.estimate_batches.lock().unwrap().clone()
+    }
+
+    /// Recorded `QueryContext.extensions` maps received over TCP `DoGet` tickets.
+    pub fn do_get_query_extensions(&self) -> Vec<BTreeMap<String, String>> {
+        self.do_get_query_extensions.lock().unwrap().clone()
+    }
+
+    /// Resets `GetFlightInfo` counters, recorded estimation batches, and recorded `DoGet` extensions.
+    pub fn clear_join_estimate_records(&self) {
+        self.get_flight_info_requests.store(0, Ordering::Relaxed);
+        self.estimate_batches.lock().unwrap().clear();
+        self.do_get_query_extensions.lock().unwrap().clear();
+    }
+
+    /// Installs or clears an optional fault on TCP `GetFlightInfo`.
+    pub fn set_get_flight_info_fault(&self, fault: GetFlightInfoFault) {
+        *self.get_flight_info_fault.lock().unwrap() = fault;
     }
 
     /// The cluster-wide number of TCP `DoGet` calls with a pending response or live response body.
@@ -158,7 +216,10 @@ fn serve_datanode_region_server<I, IO>(
         .build()
         .unwrap();
 
-    let flight_handler = FlightCraftWrapper(datanode.region_server());
+    let flight_handler = FlightCraftWrapper(InstrumentedFlightCraft {
+        inner: datanode.region_server(),
+        rpc_stats: rpc_stats.clone(),
+    });
     let region_server_handler =
         RegionServerRequestHandler::new(Arc::new(datanode.region_server()), runtime);
 
@@ -300,6 +361,93 @@ impl Deref for GuardedBody {
 impl DerefMut for GuardedBody {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.body
+    }
+}
+
+#[derive(Clone)]
+struct InstrumentedFlightCraft<T> {
+    inner: T,
+    rpc_stats: Option<Arc<DatanodeRpcStats>>,
+}
+
+type TonicResult<T> = std::result::Result<T, TonicStatus>;
+
+#[async_trait]
+impl<T: FlightCraft> FlightCraft for InstrumentedFlightCraft<T> {
+    async fn do_get(
+        &self,
+        request: TonicRequest<Ticket>,
+    ) -> TonicResult<TonicResponse<TonicStream<FlightData>>> {
+        if let Some(stats) = &self.rpc_stats
+            && let Ok(decoded) =
+                api::v1::region::QueryRequest::decode(request.get_ref().ticket.as_ref())
+        {
+            let exts = decoded
+                .header
+                .and_then(|h| h.query_context)
+                .map(|qc| qc.extensions.into_iter().collect::<BTreeMap<_, _>>())
+                .unwrap_or_default();
+            stats.do_get_query_extensions.lock().unwrap().push(exts);
+        }
+        self.inner.do_get(request).await
+    }
+
+    async fn do_put(
+        &self,
+        request: TonicRequest<Streaming<FlightData>>,
+    ) -> TonicResult<TonicResponse<TonicStream<PutResult>>> {
+        self.inner.do_put(request).await
+    }
+
+    async fn get_flight_info(
+        &self,
+        request: TonicRequest<FlightDescriptor>,
+    ) -> TonicResult<TonicResponse<FlightInfo>> {
+        if let Some(stats) = &self.rpc_stats {
+            stats
+                .get_flight_info_requests
+                .fetch_add(1, Ordering::Relaxed);
+            let decoded_table_id = BatchScanEstimateWireRequest::from_slice(&request.get_ref().cmd)
+                .ok()
+                .map(|wire| {
+                    let table_id = wire.table_id;
+                    let region_ids = wire
+                        .region_ids
+                        .into_iter()
+                        .map(RegionId::from_u64)
+                        .collect();
+                    stats
+                        .estimate_batches
+                        .lock()
+                        .unwrap()
+                        .push(RecordedBatchEstimateRpc {
+                            table_id,
+                            region_ids,
+                        });
+                    table_id
+                });
+
+            let fault = stats.get_flight_info_fault.lock().unwrap().clone();
+            match fault {
+                GetFlightInfoFault::None => {}
+                GetFlightInfoFault::Unimplemented { table_id_filter } => {
+                    if table_id_filter.is_none_or(|wanted| decoded_table_id == Some(wanted)) {
+                        return Err(TonicStatus::unimplemented(
+                            "injected unimplemented get_flight_info",
+                        ));
+                    }
+                }
+                GetFlightInfoFault::Delay {
+                    delay,
+                    table_id_filter,
+                } => {
+                    if table_id_filter.is_none_or(|wanted| decoded_table_id == Some(wanted)) {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+        self.inner.get_flight_info(request).await
     }
 }
 
