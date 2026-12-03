@@ -18,11 +18,13 @@ use std::any::Any;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Debug, Display};
 use std::pin::Pin;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use api::greptime_proto::v1::meta::{GrantedRegion as PbGrantedRegion, RegionRole as PbRegionRole};
 use api::region::RegionResponse;
+use api::v1::SemanticType;
 use async_trait::async_trait;
 use common_error::ext::{BoxedError, PlainError};
 use common_error::status_code::StatusCode;
@@ -896,6 +898,12 @@ pub struct RegionStatistic {
     /// are not counted to avoid table-level double counting when summing region statistics.
     #[serde(default)]
     pub num_rows: u64,
+    /// Whether `num_rows` covers all visible SSTs and memtables, including a confirmed empty region.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub has_complete_row_count: bool,
+    /// Partition expression version of the sampled region view. `None` means unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_expr_version: Option<u64>,
     /// The size of memtable in bytes.
     pub memtable_size: u64,
     /// The size of WAL in bytes.
@@ -1574,13 +1582,26 @@ pub struct MitoCopyRegionFromResponse {
     pub copied_file_ids: Vec<FileId>,
 }
 
+/// Identity of a table column captured by the planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanColumnBinding {
+    /// Immutable column ID from table or region metadata.
+    pub column_id: ColumnId,
+    /// Role of the captured column in the region schema.
+    pub semantic_type: SemanticType,
+}
+
 /// Bound column expectation for [`RegionScanEstimateRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedScanColumn {
     /// Column name referenced by the scan plan.
     pub name: String,
+    /// Stable region column identity and role observed by the caller.
+    pub binding: ScanColumnBinding,
     /// Expected Arrow data type observed by the caller.
     pub data_type: datatypes::arrow::datatypes::DataType,
+    /// Expected nullability observed by the caller.
+    pub is_nullable: bool,
 }
 
 /// Request to estimate expected output rows of a static region scan from
@@ -1597,6 +1618,8 @@ pub struct RegionScanEstimateRequest {
     pub deadline: Option<Instant>,
     /// Optional maximum metadata units (SSTs / row groups) to inspect before returning `None`.
     pub max_work_units: Option<usize>,
+    /// Optional counter accumulating metadata units consumed by this call for cross-region budgets.
+    pub consumed_work_units: Option<Arc<AtomicUsize>>,
 }
 
 #[async_trait]

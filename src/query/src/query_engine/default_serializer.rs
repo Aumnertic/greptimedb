@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use catalog::CatalogManagerRef;
@@ -24,7 +25,7 @@ use common_query::logical_plan::SubstraitPlanDecoder;
 use datafusion::catalog::{CatalogProviderList, TableProvider};
 use datafusion::common::{DFSchema, DataFusionError, TableReference, not_impl_err, substrait_err};
 use datafusion::error::Result;
-use datafusion::execution::context::SessionState;
+use datafusion::execution::context::{EmptySerializerRegistry, SessionState};
 use datafusion::execution::registry::SerializerRegistry;
 use datafusion::execution::{FunctionRegistry, SessionStateBuilder};
 use datafusion::logical_expr::{Extension, LogicalPlan};
@@ -34,16 +35,23 @@ use promql::functions::register_promql_functions;
 use prost::Message;
 use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
-use substrait::df_logical_plan::consumer::{DefaultSubstraitConsumer, SubstraitConsumer};
+use substrait::df_logical_plan::consumer::{
+    DefaultSubstraitConsumer, SubstraitConsumer, from_subquery,
+};
 use substrait::error::{DecodeDfPlanSnafu, DecodeRelSnafu};
 use substrait::extension_serializer::ExtensionSerializer;
+use substrait::substrait_proto_df::proto::expression::Subquery;
+use substrait::substrait_proto_df::proto::rel::RelType;
+use substrait::substrait_proto_df::proto::rel_common::EmitKind;
 use substrait::substrait_proto_df::proto::{
-    ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, Plan, Type,
+    ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, Plan, Type, plan_rel, read_rel,
 };
 use substrait::{DFLogicalSubstraitConvertor, Extensions, SubstraitPlan};
 
 use crate::dist_plan::MergeScanLogicalPlan;
 use crate::query_engine::QueryEngineState;
+
+const MAX_SCAN_ESTIMATE_PROJECTION_WORK: usize = 256 * 1024;
 
 /// Extended [`substrait::extension_serializer::ExtensionSerializer`] but supports [`MergeScanLogicalPlan`] serialization.
 #[derive(Debug)]
@@ -90,12 +98,19 @@ impl SerializerRegistry for DefaultSerializer {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PlanDecodeMode {
+    Query,
+    MergeScanPayload,
+    ScanEstimate(Instant),
+}
+
 /// Async `MergeScan` payload decoding over DataFusion's default Substrait consumer.
 struct MergeScanSubstraitConsumer<'a> {
     inner: DefaultSubstraitConsumer<'a>,
     session_state: &'a SessionState,
     catalog_manager: Option<CatalogManagerRef>,
-    payload: bool,
+    mode: PlanDecodeMode,
 }
 
 impl MergeScanSubstraitConsumer<'_> {
@@ -107,9 +122,13 @@ impl MergeScanSubstraitConsumer<'_> {
     }
 
     async fn decode_payload(&self, payload: Vec<u8>) -> Result<LogicalPlan> {
-        decode_plan(Bytes::from(payload), self.session_state, true)
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))
+        decode_plan(
+            Bytes::from(payload),
+            self.session_state,
+            PlanDecodeMode::MergeScanPayload,
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))
     }
 }
 
@@ -119,7 +138,7 @@ impl SubstraitConsumer for MergeScanSubstraitConsumer<'_> {
         &self,
         table_ref: &TableReference,
     ) -> Result<Option<Arc<dyn TableProvider>>> {
-        if !self.payload {
+        if !matches!(self.mode, PlanDecodeMode::MergeScanPayload) {
             return self.inner.resolve_table_ref(table_ref).await;
         }
 
@@ -191,6 +210,13 @@ impl SubstraitConsumer for MergeScanSubstraitConsumer<'_> {
         self.inner.lambda_variable(steps_out, field_idx)
     }
 
+    async fn consume_subquery(&self, expr: &Subquery, input_schema: &DFSchema) -> Result<Expr> {
+        if matches!(self.mode, PlanDecodeMode::ScanEstimate(_)) {
+            return not_impl_err!("Scan estimates do not support Substrait subqueries");
+        }
+        from_subquery(self, expr, input_schema).await
+    }
+
     async fn consume_extension_leaf(&self, rel: &ExtensionLeafRel) -> Result<LogicalPlan> {
         // Unknown and detail-less leaves keep the default consumer's errors.
         let Some(detail) = rel.detail.as_ref() else {
@@ -251,9 +277,15 @@ impl SubstraitConsumer for MergeScanSubstraitConsumer<'_> {
 async fn decode_plan(
     bytes: Bytes,
     state: &SessionState,
-    payload: bool,
+    mode: PlanDecodeMode,
 ) -> substrait::error::Result<LogicalPlan> {
     let plan = Plan::decode(bytes).context(DecodeRelSnafu)?;
+    if let PlanDecodeMode::ScanEstimate(deadline) = mode
+        && scan_estimate_projection_budget(&plan, deadline).is_none()
+    {
+        return not_impl_err!("Substrait scan estimate plan is unsupported or exceeds its budget")
+            .context(DecodeDfPlanSnafu);
+    }
     let extensions = Extensions::try_from(&plan.extensions).context(DecodeDfPlanSnafu)?;
     if !extensions.type_variations.is_empty() {
         return not_impl_err!("Type variation extensions are not supported")
@@ -268,7 +300,7 @@ async fn decode_plan(
         inner: DefaultSubstraitConsumer::new(&extensions, state),
         session_state: state,
         catalog_manager,
-        payload,
+        mode,
     };
 
     DFLogicalSubstraitConvertor
@@ -276,10 +308,106 @@ async fn decode_plan(
         .await
 }
 
+// A ProjectRel assigns unique names to its input columns and explicit expressions.
+// An Emit does so again for its remapped outputs. A duplicate can check every
+// earlier name for a free suffix. Charge the square of each stage's width before
+// converting any relation. Estimate plans consist of a single scan under unary
+// wrappers, and the estimate consumer rejects expression subqueries.
+fn scan_estimate_projection_budget(plan: &Plan, deadline: Instant) -> Option<()> {
+    let [relation] = plan.relations.as_slice() else {
+        return None;
+    };
+    let (mut relation, renames_root) = match relation.rel_type.as_ref()? {
+        plan_rel::RelType::Rel(relation) => (relation, false),
+        plan_rel::RelType::Root(root) => (root.input.as_ref()?, !root.names.is_empty()),
+    };
+
+    let mut stages = Vec::new();
+    let scan_width = loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let (common, input, project, scan_width) = match relation.rel_type.as_ref()? {
+            RelType::Read(read)
+                if matches!(read.read_type, Some(read_rel::ReadType::NamedTable(_))) =>
+            {
+                let base_width = read.base_schema.as_ref()?.r#struct.as_ref()?.types.len();
+                let width = if let Some(mask) = read
+                    .projection
+                    .as_ref()
+                    .and_then(|mask| mask.select.as_ref())
+                {
+                    if mask
+                        .struct_items
+                        .iter()
+                        .any(|item| item.field as usize >= base_width)
+                    {
+                        return None;
+                    }
+                    mask.struct_items.len()
+                } else {
+                    base_width
+                };
+                (read.common.as_ref(), None, None, Some(width))
+            }
+            RelType::Project(project) => (
+                project.common.as_ref(),
+                project.input.as_deref(),
+                Some(project.expressions.len()),
+                None,
+            ),
+            RelType::Filter(filter) => {
+                (filter.common.as_ref(), filter.input.as_deref(), None, None)
+            }
+            RelType::Sort(sort) => (sort.common.as_ref(), sort.input.as_deref(), None, None),
+            RelType::Fetch(fetch) => (fetch.common.as_ref(), fetch.input.as_deref(), None, None),
+            _ => return None,
+        };
+        let emit = match common.and_then(|common| common.emit_kind.as_ref()) {
+            Some(EmitKind::Emit(emit)) => Some(emit.output_mapping.as_slice()),
+            _ => None,
+        };
+        stages.push((project, emit));
+        if let Some(width) = scan_width {
+            break width;
+        }
+        relation = input?;
+    };
+
+    let mut remaining = MAX_SCAN_ESTIMATE_PROJECTION_WORK;
+    let mut charge = |width: usize| {
+        remaining = remaining.checked_sub(width.checked_mul(width)?)?;
+        Some(())
+    };
+    let mut width = scan_width;
+    charge(width)?;
+    for (project, emit) in stages.into_iter().rev() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if let Some(expressions) = project {
+            width = width.checked_add(expressions)?;
+            charge(width)?;
+        }
+        if let Some(emit) = emit {
+            charge(emit.len())?;
+            if emit.iter().any(|&index| index as usize >= width) {
+                return None;
+            }
+            width = emit.len();
+        }
+    }
+    if renames_root {
+        charge(width)?;
+    }
+    (Instant::now() < deadline).then_some(())
+}
+
 /// The datafusion `[LogicalPlan]` decoder.
 pub struct DefaultPlanDecoder {
     session_state: SessionState,
     query_ctx: QueryContextRef,
+    mode: PlanDecodeMode,
 }
 
 impl DefaultPlanDecoder {
@@ -290,7 +418,13 @@ impl DefaultPlanDecoder {
         Ok(Self {
             session_state,
             query_ctx: query_ctx.clone(),
+            mode: PlanDecodeMode::Query,
         })
+    }
+
+    pub(crate) fn for_scan_estimate(mut self, deadline: Instant) -> Self {
+        self.mode = PlanDecodeMode::ScanEstimate(deadline);
+        self
     }
 }
 
@@ -332,14 +466,29 @@ impl SubstraitPlanDecoder for DefaultPlanDecoder {
         catalog_list: Arc<dyn CatalogProviderList>,
         optimize: bool,
     ) -> common_query::error::Result<LogicalPlan> {
+        let scan_estimate = matches!(self.mode, PlanDecodeMode::ScanEstimate(_));
+        let serializer: Arc<dyn SerializerRegistry> = if scan_estimate {
+            Arc::new(EmptySerializerRegistry)
+        } else {
+            Arc::new(DefaultSerializer)
+        };
         let mut session_state = SessionStateBuilder::new_from_existing(self.session_state.clone())
-            .with_serializer_registry(Arc::new(DefaultSerializer))
+            .with_serializer_registry(serializer)
             .with_catalog_list(catalog_list)
             .build();
         // Re-register after the build to avoid Greptime UDF alias collisions.
         register_greptime_functions(&mut session_state, &self.query_ctx)?;
 
-        let logical_plan = decode_plan(message, &session_state, false)
+        if scan_estimate {
+            // Estimates must resolve every read against the supplied schema.
+            // The regular MergeScan consumer can consult the live engine catalog.
+            session_state
+                .config_mut()
+                .options_mut()
+                .catalog
+                .information_schema = false;
+        }
+        let logical_plan = decode_plan(message, &session_state, self.mode)
             .await
             .map_err(BoxedError::new)
             .context(common_query::error::DecodePlanSnafu)?;
@@ -670,12 +819,12 @@ mod tests {
             QueryOptions::default(),
         )
         .query_engine();
-        let decoded = plan_decoder(engine.as_ref())
-            .decode(
-                encode_plan(&merge_scan(numbers_scan(), false)),
-                request_catalog_list(),
-                false,
-            )
+        let bytes = encode_plan(&merge_scan(numbers_scan(), false));
+        let engine_ctx = engine.engine_context(QueryContext::arc()).unwrap();
+        let decoded = engine_ctx
+            .new_plan_decoder()
+            .unwrap()
+            .decode(bytes.clone(), request_catalog_list(), false)
             .await
             .unwrap();
 
@@ -693,6 +842,34 @@ mod tests {
         assert_eq!(scan.table_name.table(), NUMBERS_TABLE_NAME);
         assert_eq!(scan.source.schema().fields().len(), 1);
         assert_eq!(scan.source.schema().field(0).name(), "number");
+
+        let result = engine_ctx
+            .new_scan_estimate_plan_decoder(Instant::now() + std::time::Duration::from_secs(2))
+            .unwrap()
+            .decode(bytes, request_catalog_list(), false)
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn scan_estimate_projection_budget_charges_emit_without_explicit_project() {
+        let mut plan = Plan::decode(encode_plan(&numbers_scan())).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        assert!(scan_estimate_projection_budget(&plan, deadline).is_some());
+
+        let Some(plan_rel::RelType::Root(root)) = &mut plan.relations[0].rel_type else {
+            panic!("expected relation root");
+        };
+        let Some(RelType::Read(read)) = &mut root.input.as_mut().unwrap().rel_type else {
+            panic!("expected a ReadRel");
+        };
+        let common = read.common.get_or_insert_with(Default::default);
+        common.emit_kind = Some(EmitKind::Emit(
+            substrait::substrait_proto_df::proto::rel_common::Emit {
+                output_mapping: vec![0; 800],
+            },
+        ));
+        assert!(scan_estimate_projection_budget(&plan, deadline).is_none());
     }
 
     /// Nested `MergeScan` payloads decode recursively.
@@ -1016,7 +1193,7 @@ mod tests {
                 .config()
                 .get_extension::<QueryEngineState>()
                 .map(|s| s.catalog_manager().clone()),
-            payload: true,
+            mode: PlanDecodeMode::MergeScanPayload,
         };
         for reference in [
             TableReference::bare(NUMBERS_TABLE_NAME),
@@ -1492,7 +1669,7 @@ mod tests {
             inner: DefaultSubstraitConsumer::new(&extensions, &state),
             session_state: &state,
             catalog_manager: Some(catalog_manager),
-            payload: false,
+            mode: PlanDecodeMode::Query,
         };
         let decoded = consumer.decode_payload(bytes.to_vec()).await.unwrap();
 

@@ -52,7 +52,10 @@ use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
 use crate::dist_plan::PredicateExtractor;
-use crate::dist_plan::join_estimate::{JoinEstimateQueryScope, occurrence_key_for_node};
+use crate::dist_plan::join_estimate::{
+    JoinEstimateQueryScope, is_append_only_mito_table, occurrence_key_for_node,
+    query_context_has_sequence_or_flow_fences,
+};
 use crate::dist_plan::merge_scan::{MergeScanExec, MergeScanLogicalPlan};
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
@@ -229,7 +232,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
         let ResolvedMergeScanRegions {
             regions,
             series_disjoint,
-            table_info,
+            captured_table_info,
             physical_table_route,
         } = resolved;
 
@@ -270,28 +273,28 @@ impl ExtensionPlanner for DistExtensionPlanner {
             && let Some(scope) = session_state
                 .config()
                 .get_extension::<JoinEstimateQueryScope>()
+            && let Some(table_info) = &captured_table_info
+            && Instant::now() < scope.deadline
+            && let Some(validated_plan) = scope.scan(occurrence_key_for_node(node, merge_scan))
+            && is_append_only_mito_table(table_info)
+            && !query_context_has_sequence_or_flow_fences(&query_ctx)
+            && scope.try_reserve_regions(regions.len())
         {
-            let occ_key = occurrence_key_for_node(node, merge_scan);
-            if scope.is_eligible(occ_key)
-                && Instant::now() < scope.deadline
-                && scope.try_reserve_regions(regions.len())
-            {
-                self.region_query_handler
-                    .estimate_region_scan_rows(RegionScanEstimateContext {
-                        options: &scope.options,
-                        read_preference: query_ctx.read_preference(),
-                        physical_table_route: physical_table_route.as_ref(),
-                        table_info: table_info.as_ref(),
-                        regions: &regions,
-                        plan: &region_plan,
-                        query_ctx: &query_ctx,
-                        deadline: scope.deadline,
-                        peer_semaphore: &scope.peer_semaphore,
-                    })
-                    .await
-            } else {
-                None
-            }
+            self.region_query_handler
+                .estimate_region_scan_rows(RegionScanEstimateContext {
+                    options: &scope.options,
+                    read_preference: query_ctx.read_preference(),
+                    physical_table_route: physical_table_route.as_ref(),
+                    table_info,
+                    regions: &regions,
+                    plan: &region_plan,
+                    validated_plan,
+                    query_ctx: &query_ctx,
+                    deadline: scope.deadline,
+                    peer_semaphore: &scope.peer_semaphore,
+                })
+                .await
+                .filter(|_| Instant::now() < scope.deadline)
         } else {
             None
         };
@@ -321,7 +324,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
 struct ResolvedMergeScanRegions {
     regions: Vec<RegionId>,
     series_disjoint: bool,
-    table_info: TableInfoRef,
+    captured_table_info: Option<TableInfoRef>,
     physical_table_route: Arc<PhysicalTableRouteValue>,
 }
 
@@ -509,7 +512,7 @@ impl DistExtensionPlanner {
         Ok(ResolvedMergeScanRegions {
             regions,
             series_disjoint,
-            table_info,
+            captured_table_info: captured_table.map(|_| table_info),
             physical_table_route,
         })
     }

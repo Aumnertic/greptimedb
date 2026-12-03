@@ -151,6 +151,9 @@ struct SideSummary {
     expected_num_rows: Option<usize>,
     accepted_dyn_filter: bool,
     post_stats_rows: Precision<usize>,
+    post_stats_bytes: Precision<usize>,
+    join_input_rows: Precision<usize>,
+    join_input_bytes: Precision<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -196,12 +199,18 @@ fn summarize_side(plan: &Arc<dyn ExecutionPlan>) -> SideSummary {
     let stats = StatisticsContext::new()
         .compute(scan, &StatisticsArgs::new())
         .unwrap();
+    let join_input_stats = StatisticsContext::new()
+        .compute(plan.as_ref(), &StatisticsArgs::new())
+        .unwrap();
     SideSummary {
         table_name: scan.table().table_name.clone(),
         region_count: scan.regions().len(),
         expected_num_rows: scan.expected_num_rows_option(),
         accepted_dyn_filter: scan.has_accepted_dyn_filter(),
         post_stats_rows: stats.num_rows,
+        post_stats_bytes: stats.total_byte_size,
+        join_input_rows: join_input_stats.num_rows,
+        join_input_bytes: join_input_stats.total_byte_size,
     }
 }
 
@@ -494,6 +503,9 @@ async fn test_join_selection_poc_standalone() {
     assert_eq!(wide.build.expected_num_rows, Some(1_000));
     assert!(!wide.build.accepted_dyn_filter);
     assert_eq!(wide.build.post_stats_rows, Precision::Inexact(1_000));
+    assert_eq!(wide.build.post_stats_bytes, Precision::Absent);
+    assert_eq!(wide.build.join_input_rows, Precision::Inexact(1_000));
+    assert_eq!(wide.build.join_input_bytes, Precision::Absent);
     assert_eq!(wide.probe.table_name, "events");
     assert_eq!(wide.probe.region_count, 3);
     assert_eq!(wide.probe.expected_num_rows, Some(10_000));
@@ -503,6 +515,9 @@ async fn test_join_selection_poc_standalone() {
         Precision::Absent,
         "accepted dynamic filter pushdown (`PushedDown::Yes`) must invalidate probe MergeScanExec stats"
     );
+    assert_eq!(wide.probe.post_stats_bytes, Precision::Absent);
+    assert_eq!(wide.probe.join_input_rows, Precision::Absent);
+    assert_eq!(wide.probe.join_input_bytes, Precision::Absent);
     assert_eq!(wide.executed_rows, off_wide.executed_rows);
 
     // 2. 10ms narrow window (`BatchedRpc`): `events = 10` vs `devices = 1,000` -> flips to `events` as build side!
@@ -594,6 +609,9 @@ async fn test_join_selection_poc_two_datanodes_real_flight_grpc() {
     let runtime_override = JoinEstimateRuntimeOverride::new();
     let fe_plugins = Plugins::new();
     fe_plugins.insert(runtime_override.clone());
+    let mut query_options = poc_query_options();
+    query_options.join_estimate =
+        JoinEstimateOptions::with_mode(JoinEstimateMode::HeartbeatUniform);
 
     let cluster = GreptimeDbClusterBuilder::new("join_selection_poc_2dn")
         .await
@@ -601,7 +619,7 @@ async fn test_join_selection_poc_two_datanodes_real_flight_grpc() {
         .with_real_datanode_grpc_addr(true)
         .with_frontend_real_datanode_grpc(true)
         .with_meta_selector(Arc::new(TwoOnePeerSelector))
-        .with_query_options(poc_query_options())
+        .with_query_options(query_options)
         .with_mito_config(poc_mito_config())
         .with_frontend_plugins(fe_plugins)
         .build(false)
@@ -615,10 +633,6 @@ async fn test_join_selection_poc_two_datanodes_real_flight_grpc() {
 
     setup_poc_tables(fe).await;
 
-    let dn1 = cluster.datanode_instances.get(&1).expect("datanode 1");
-    let dn2 = cluster.datanode_instances.get(&2).expect("datanode 2");
-    sync_region_stat_cache(fe, &stat_cache, &[dn1, dn2]).await;
-
     let stats1 = cluster.datanode_rpc_stats(1).expect("rpc stats dn1");
     let stats2 = cluster.datanode_rpc_stats(2).expect("rpc stats dn2");
     let clear_rpc_records = || {
@@ -629,6 +643,47 @@ async fn test_join_selection_poc_two_datanodes_real_flight_grpc() {
     let events_table_id = lookup_table_id(fe, "events").await;
     let devices_table_id = lookup_table_id(fe, "devices").await;
     let skewed_table_id = lookup_table_id(fe, "events_skewed").await;
+
+    // Observe the production cache refresh after both datanodes report the flushed rows.
+    let mut heartbeat_regions = Vec::new();
+    for (table_id, expected_rows) in [
+        (events_table_id, vec![4_000, 3_000, 3_000]),
+        (devices_table_id, vec![1_000]),
+        (skewed_table_id, vec![4_000, 3_000, 3_000]),
+    ] {
+        let route = fe
+            .partition_manager()
+            .find_physical_table_route(table_id)
+            .await
+            .unwrap();
+        assert_eq!(route.region_routes.len(), expected_rows.len());
+        for region in &route.region_routes {
+            heartbeat_regions.push((
+                region.leader_peer.as_ref().unwrap().id,
+                region.region.id,
+                expected_rows[region.region.id.region_number() as usize],
+            ));
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !heartbeat_regions.iter().all(|&(peer, region, rows)| {
+            stat_cache
+                .get(peer, region)
+                .is_some_and(|stat| stat.has_complete_row_count && stat.num_rows == rows)
+        }) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("frontend must refresh region counts from real datanode heartbeats");
+    let hb_skewed =
+        run_and_inspect_hash_join(fe, SKEWED_NARROW_JOIN_SQL, QueryContext::arc()).await;
+    assert_eq!(stats1.get_flight_info_requests(), 0);
+    assert_eq!(stats2.get_flight_info_requests(), 0);
+    assert_eq!(hb_skewed.build.table_name, "events_skewed");
+    assert_eq!(hb_skewed.build.expected_num_rows, Some(10));
+    assert_eq!(hb_skewed.probe.expected_num_rows, Some(1_000));
+    assert_eq!(hb_skewed.executed_rows, 9_000);
 
     // Baseline under `Off` mode + capture wire `DoGet` QueryContext extensions.
     clear_rpc_records();
@@ -694,14 +749,63 @@ async fn test_join_selection_poc_two_datanodes_real_flight_grpc() {
     assert_eq!(stats1.get_flight_info_requests(), 0);
     assert_eq!(stats2.get_flight_info_requests(), 0);
 
+    clear_rpc_records();
+    let fixed_join_ctx = Arc::new(
+        QueryContextBuilder::default()
+            .set_extension("query.parallelism".to_string(), "1".to_string())
+            .set_extension(
+                "datafusion.optimizer.join_reordering".to_string(),
+                "false".to_string(),
+            )
+            .build(),
+    );
+    let fixed_join = run_and_inspect_hash_join(fe, NARROW_JOIN_SQL, fixed_join_ctx).await;
+    assert_eq!(fixed_join.mode, PartitionMode::CollectLeft);
+    assert_eq!(fixed_join.executed_rows, 10);
+    assert_eq!(stats1.get_flight_info_requests(), 0);
+    assert_eq!(stats2.get_flight_info_requests(), 0);
+
+    for table in ["updates_a", "updates_b"] {
+        exec_sql(
+            fe,
+            &format!("CREATE TABLE {table} (id BIGINT, ts TIMESTAMP TIME INDEX, PRIMARY KEY (id))"),
+        )
+        .await;
+        exec_sql(
+            fe,
+            &format!("INSERT INTO {table} VALUES (1, '1970-01-01T00:00:00Z')"),
+        )
+        .await;
+    }
+    clear_rpc_records();
+    let update_join = run_and_inspect_hash_join(
+        fe,
+        "SELECT a.ts, b.ts FROM updates_a a JOIN updates_b b ON a.id = b.id",
+        QueryContext::arc(),
+    )
+    .await;
+    assert_eq!(update_join.executed_rows, 1);
+    assert_eq!(update_join.build.expected_num_rows, None);
+    assert_eq!(update_join.probe.expected_num_rows, None);
+    assert_eq!(stats1.get_flight_info_requests(), 0);
+    assert_eq!(stats2.get_flight_info_requests(), 0);
+
     // 2. Per-peer batching (`[2 regions on Peer 1, 1 region on Peer 2]`), wire purity, & 10s wide join.
     clear_rpc_records();
     let wide = run_and_inspect_hash_join(fe, WIDE_JOIN_SQL, QueryContext::arc()).await;
     assert_eq!(wide.mode, PartitionMode::CollectLeft);
     assert_eq!(wide.build.table_name, "devices");
     assert_eq!(wide.build.expected_num_rows, Some(1_000));
+    assert_eq!(wide.build.post_stats_rows, Precision::Inexact(1_000));
+    assert_eq!(wide.build.post_stats_bytes, Precision::Absent);
+    assert_eq!(wide.build.join_input_rows, Precision::Inexact(1_000));
+    assert_eq!(wide.build.join_input_bytes, Precision::Absent);
     assert_eq!(wide.probe.table_name, "events");
     assert_eq!(wide.probe.expected_num_rows, Some(10_000));
+    assert_eq!(wide.probe.post_stats_rows, Precision::Absent);
+    assert_eq!(wide.probe.post_stats_bytes, Precision::Absent);
+    assert_eq!(wide.probe.join_input_rows, Precision::Absent);
+    assert_eq!(wide.probe.join_input_bytes, Precision::Absent);
     assert_eq!(wide.executed_rows, 10_000);
 
     let dn1_batches = stats1.estimate_batches();
@@ -773,23 +877,140 @@ async fn test_join_selection_poc_two_datanodes_real_flight_grpc() {
     assert_eq!(narrow.mode, PartitionMode::CollectLeft);
     assert_eq!(narrow.build.table_name, "events");
     assert_eq!(narrow.build.expected_num_rows, Some(10));
+    assert_eq!(narrow.build.post_stats_rows, Precision::Inexact(10));
+    assert_eq!(narrow.build.post_stats_bytes, Precision::Absent);
+    assert_eq!(narrow.build.join_input_rows, Precision::Inexact(10));
+    assert_eq!(narrow.build.join_input_bytes, Precision::Absent);
     assert_eq!(narrow.probe.table_name, "devices");
     assert_eq!(narrow.probe.expected_num_rows, Some(1_000));
+    assert_eq!(narrow.probe.post_stats_rows, Precision::Absent);
+    assert_eq!(narrow.probe.post_stats_bytes, Precision::Absent);
+    assert_eq!(narrow.probe.join_input_rows, Precision::Absent);
+    assert_eq!(narrow.probe.join_input_bytes, Precision::Absent);
     assert_eq!(narrow.executed_rows, 10);
 
-    // 4. Skewed dual-SST comparison (`HeartbeatUniform` 0 RPCs vs `BatchedRpc` per-SST bounds).
+    // [P1-3] QueryContext carrying snapshot sequence fences must skip both `HeartbeatUniform` and
+    // `BatchedRpc` on Frontend (0 RPCs sent, no snapshot map mutation).
     clear_rpc_records();
+    let fenced_ctx = QueryContext::arc();
+    fenced_ctx.set_snapshot(
+        store_api::storage::RegionId::new(events_table_id, 0).as_u64(),
+        10_000,
+    );
+    let fenced_rpc = run_and_inspect_hash_join(fe, NARROW_JOIN_SQL, fenced_ctx.clone()).await;
+    assert_eq!(stats1.get_flight_info_requests(), 0);
+    assert_eq!(stats2.get_flight_info_requests(), 0);
+    assert_eq!(fenced_rpc.build.expected_num_rows, None);
+    assert_eq!(fenced_rpc.probe.expected_num_rows, None);
+    assert_eq!(fenced_ctx.snapshots().len(), 1);
+    assert_eq!(fenced_rpc.executed_rows, 10);
+
     runtime_override.set(JoinEstimateOptions::with_mode(
         JoinEstimateMode::HeartbeatUniform,
     ));
-    let hb_skewed =
-        run_and_inspect_hash_join(fe, SKEWED_NARROW_JOIN_SQL, QueryContext::arc()).await;
-    assert_eq!(stats1.get_flight_info_requests(), 0);
-    assert_eq!(stats2.get_flight_info_requests(), 0);
-    assert_eq!(hb_skewed.build.table_name, "events_skewed");
-    assert_eq!(hb_skewed.build.expected_num_rows, Some(10));
-    assert_eq!(hb_skewed.executed_rows, 9_000);
+    let fenced_hb = run_and_inspect_hash_join(fe, NARROW_JOIN_SQL, fenced_ctx).await;
+    assert_eq!(fenced_hb.build.expected_num_rows, None);
+    assert_eq!(fenced_hb.probe.expected_num_rows, None);
+    runtime_override.set(JoinEstimateOptions::with_mode(JoinEstimateMode::BatchedRpc));
 
+    // [P2-2] Distributed narrow fixed-width fact table (`narrow_facts`) vs wide dimension table
+    // (`wide_devices`): verify `MergeScanProjection` keeps `total_byte_size == Precision::Absent`
+    // while `num_rows` drives accurate 10s (`wide_devices` build) vs 10ms (`narrow_facts` build) flip!
+    exec_sql(
+        fe,
+        "CREATE TABLE narrow_facts (
+            device_id BIGINT NOT NULL,
+            val BIGINT,
+            ts TIMESTAMP(3) TIME INDEX,
+            PRIMARY KEY (device_id)
+        )
+        PARTITION ON COLUMNS (device_id) (
+            device_id < 400,
+            device_id >= 400 AND device_id < 700,
+            device_id >= 700
+        )
+        WITH (append_mode = 'true')",
+    )
+    .await;
+    exec_sql(
+        fe,
+        "CREATE TABLE wide_devices (
+            device_id BIGINT NOT NULL,
+            c1 BIGINT,
+            c2 BIGINT,
+            c3 BIGINT,
+            c4 BIGINT,
+            label STRING,
+            description STRING,
+            ts TIMESTAMP(3) TIME INDEX,
+            PRIMARY KEY (device_id)
+        ) WITH (append_mode = 'true')",
+    )
+    .await;
+    for chunk in build_uniform_event_tuples().chunks(2_000) {
+        let mut values = String::with_capacity(chunk.len() * 44);
+        for (idx, &(device_id, ts_ms)) in chunk.iter().enumerate() {
+            if idx > 0 {
+                values.push(',');
+            }
+            let ts = format_ts_ms(ts_ms);
+            values.push_str(&format!("({device_id}, {device_id}, '{ts}')"));
+        }
+        exec_sql(fe, &format!("INSERT INTO narrow_facts VALUES {values}")).await;
+    }
+    exec_sql(fe, "ADMIN FLUSH_TABLE('narrow_facts')").await;
+    let mut wide_dev_vals = String::with_capacity(1_000 * 96);
+    for device_id in 0..1_000i64 {
+        if device_id > 0 {
+            wide_dev_vals.push(',');
+        }
+        let ts = format_ts_ms(device_id);
+        wide_dev_vals.push_str(&format!(
+            "({device_id}, 1, 2, 3, 4, 'lbl-{device_id}', 'desc-{device_id}-wide-column', '{ts}')"
+        ));
+    }
+    exec_sql(
+        fe,
+        &format!("INSERT INTO wide_devices VALUES {wide_dev_vals}"),
+    )
+    .await;
+    exec_sql(fe, "ADMIN FLUSH_TABLE('wide_devices')").await;
+
+    let nf_wide = run_and_inspect_hash_join(
+        fe,
+        "SELECT f.ts, f.val, d.c1, d.c2, d.c3, d.c4, d.label, d.description \
+         FROM narrow_facts f JOIN wide_devices d ON f.device_id = d.device_id \
+         WHERE f.ts >= '1970-01-01T00:00:00.000Z' AND f.ts < '1970-01-01T00:00:10.000Z'",
+        QueryContext::arc(),
+    )
+    .await;
+    assert_eq!(nf_wide.mode, PartitionMode::CollectLeft);
+    assert_eq!(nf_wide.build.table_name, "wide_devices");
+    assert_eq!(nf_wide.build.join_input_rows, Precision::Inexact(1_000));
+    assert_eq!(nf_wide.build.join_input_bytes, Precision::Absent);
+    assert_eq!(nf_wide.probe.table_name, "narrow_facts");
+    assert_eq!(nf_wide.probe.expected_num_rows, Some(10_000));
+    assert_eq!(nf_wide.probe.join_input_bytes, Precision::Absent);
+    assert_eq!(nf_wide.executed_rows, 10_000);
+
+    let nf_narrow = run_and_inspect_hash_join(
+        fe,
+        "SELECT f.ts, f.val, d.c1, d.c2, d.c3, d.c4, d.label, d.description \
+         FROM narrow_facts f JOIN wide_devices d ON f.device_id = d.device_id \
+         WHERE f.ts >= '1970-01-01T00:00:00.000Z' AND f.ts < '1970-01-01T00:00:00.010Z'",
+        QueryContext::arc(),
+    )
+    .await;
+    assert_eq!(nf_narrow.mode, PartitionMode::CollectLeft);
+    assert_eq!(nf_narrow.build.table_name, "narrow_facts");
+    assert_eq!(nf_narrow.build.join_input_rows, Precision::Inexact(10));
+    assert_eq!(nf_narrow.build.join_input_bytes, Precision::Absent);
+    assert_eq!(nf_narrow.probe.table_name, "wide_devices");
+    assert_eq!(nf_narrow.probe.expected_num_rows, Some(1_000));
+    assert_eq!(nf_narrow.probe.join_input_bytes, Precision::Absent);
+    assert_eq!(nf_narrow.executed_rows, 10);
+
+    // 4. Skewed dual-SST comparison using `BatchedRpc` per-SST bounds.
     clear_rpc_records();
     runtime_override.set(JoinEstimateOptions::with_mode(JoinEstimateMode::BatchedRpc));
     let rpc_skewed =

@@ -48,7 +48,7 @@ use store_api::storage::RegionId;
 
 pub use self::batch_scan_estimate::{
     BATCH_SCAN_ESTIMATE_WIRE_VERSION, BatchScanEstimateRequest, BatchScanEstimateWireRequest,
-    BatchScanEstimateWireResponse,
+    BatchScanEstimateWireResponse, ValidatedScanSubplan, validate_scan_estimate_plan,
 };
 /// Current wire-format version for remote dynamic filter payload updates.
 pub use self::initial_remote_dyn_filter_reg::{

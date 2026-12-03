@@ -19,7 +19,9 @@
 //! [`PageIndexPolicy::Skip`], performing zero compact-footer decodes and zero
 //! disk or object-store I/O.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use api::v1::SemanticType;
@@ -49,8 +51,7 @@ use crate::read::scan_region::{ScanInput, request_preserves_rows};
 use crate::region::version::Version;
 use crate::sst::FormatType;
 use crate::sst::file::FileHandle;
-use crate::sst::parquet::flat_format::{FlatReadFormat, sst_column_id_indices};
-use crate::sst::parquet::format::scalar_leaf_index;
+use crate::sst::parquet::flat_format::{FlatReadFormat, sst_column_ids};
 use crate::sst::parquet::metadata::{primary_key_leaf_index, time_index_leaf_and_unit};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
@@ -95,7 +96,11 @@ pub(crate) async fn estimate_version_scan(
     cache_strategy: &CacheStrategy,
     request: &RegionScanEstimateRequest,
 ) -> Option<u64> {
-    let mut budget = BudgetTracker::new(request.deadline, request.max_work_units);
+    let mut budget = BudgetTracker::new(
+        request.deadline,
+        request.max_work_units,
+        request.consumed_work_units.clone(),
+    );
     if !budget.check_deadline() {
         return None;
     }
@@ -121,6 +126,9 @@ pub(crate) async fn estimate_version_scan(
     let parsed = ParsedFilters::parse(metadata, &request.filters)?;
     if let Some(pruning_range) = parsed.pruning_time_range() {
         for memtable in version.memtables.list_memtables() {
+            if !budget.check_deadline() {
+                return None;
+            }
             let Some((start, end)) = memtable.stats().time_range() else {
                 continue;
             };
@@ -150,7 +158,7 @@ pub(crate) async fn estimate_version_scan(
         let cap = u64::try_from(limit).unwrap_or(u64::MAX);
         rows = rows.min(cap);
     }
-    Some(rows)
+    budget.check_deadline().then_some(rows)
 }
 
 fn expected_columns_match(metadata: &RegionMetadata, expected: &[ExpectedScanColumn]) -> bool {
@@ -158,6 +166,12 @@ fn expected_columns_match(metadata: &RegionMetadata, expected: &[ExpectedScanCol
         let Some(col) = metadata.column_by_name(&col_spec.name) else {
             return false;
         };
+        if col.column_id != col_spec.binding.column_id
+            || col.semantic_type != col_spec.binding.semantic_type
+            || col_spec.is_nullable != col.column_schema.is_nullable()
+        {
+            return false;
+        }
         let actual_arrow = col.column_schema.data_type.as_arrow_type();
         actual_arrow == col_spec.data_type
             || (col.semantic_type == SemanticType::Tag
@@ -361,7 +375,9 @@ impl ParsedFilters {
                     return None;
                 };
                 let col_meta = metadata.column_by_name(&col.name)?;
-                if col_meta.column_schema.is_nullable() {
+                if col_meta.column_schema.is_nullable()
+                    || col_meta.column_schema.data_type.is_json2()
+                {
                     required_not_null_col_ids.insert(col_meta.column_id);
                 }
                 continue;
@@ -465,7 +481,7 @@ fn parse_leading_tag_eq<'a>(
 struct BudgetTracker {
     deadline: Option<Instant>,
     remaining_units: Option<usize>,
-    steps_since_clock: usize,
+    consumed_units: Option<Arc<AtomicUsize>>,
 }
 
 impl BudgetTracker {
@@ -473,15 +489,19 @@ impl BudgetTracker {
         Self {
             deadline: None,
             remaining_units: None,
-            steps_since_clock: 0,
+            consumed_units: None,
         }
     }
 
-    fn new(deadline: Option<Instant>, max_work_units: Option<usize>) -> Self {
+    fn new(
+        deadline: Option<Instant>,
+        max_work_units: Option<usize>,
+        consumed_units: Option<Arc<AtomicUsize>>,
+    ) -> Self {
         Self {
             deadline,
             remaining_units: max_work_units,
-            steps_since_clock: 0,
+            consumed_units,
         }
     }
 
@@ -490,18 +510,17 @@ impl BudgetTracker {
     }
 
     fn consume(&mut self, units: usize) -> bool {
+        if !self.check_deadline() {
+            return false;
+        }
         if let Some(rem) = &mut self.remaining_units {
             let Some(next) = rem.checked_sub(units) else {
                 return false;
             };
             *rem = next;
         }
-        self.steps_since_clock = self.steps_since_clock.saturating_add(units);
-        if self.steps_since_clock >= 64 {
-            self.steps_since_clock = 0;
-            if !self.check_deadline() {
-                return false;
-            }
+        if let Some(counter) = &self.consumed_units {
+            counter.fetch_add(units, Ordering::Relaxed);
         }
         true
     }
@@ -565,20 +584,6 @@ fn file_time_bounds_in_unit(file: &FileHandle, unit: TimeUnit) -> Option<(i64, i
     (min_ts <= max_ts).then_some((min_ts, max_ts))
 }
 
-fn partition_expr_matches(
-    region_partition_expr: Option<&PartitionExpr>,
-    file: &FileHandle,
-) -> bool {
-    match (
-        region_partition_expr,
-        file.meta_ref().partition_expr.as_deref(),
-    ) {
-        (None, _) => true,
-        (Some(region_expr), Some(file_expr)) => region_expr == file_expr,
-        (Some(_), None) => false,
-    }
-}
-
 /// Reconciled resident footer state for one SST.
 struct ReconciledFooter {
     /// Exact `(min, max)` in `target_unit` for each row group (`None` for 0-row groups),
@@ -593,25 +598,21 @@ struct ReconciledFooter {
 /// row-group time statistics are merely absent/incomplete.
 fn reconcile_resident_footer(
     file: &FileHandle,
-    f_min: i64,
-    f_max: i64,
+    (f_min, f_max): (i64, i64),
     sst: &CachedSstMeta,
     current_metadata: &RegionMetadata,
     target_unit: TimeUnit,
     check_pk_bounds: bool,
+    budget: &mut BudgetTracker,
 ) -> Option<ReconciledFooter> {
     let manifest_rows = file.num_rows();
     let parquet_meta = sst.parquet_metadata();
     if usize::try_from(parquet_meta.file_metadata().num_rows()).ok() != Some(manifest_rows) {
         return None;
     }
-    let sum_rg_rows = parquet_meta
-        .row_groups()
-        .iter()
-        .try_fold(0usize, |acc, rg| {
-            acc.checked_add(usize::try_from(rg.num_rows()).ok()?)
-        })?;
-    if sum_rg_rows != manifest_rows {
+    let row_groups = parquet_meta.row_groups();
+    // Reserve the metadata units before iterating or allocating row-group bounds.
+    if !budget.consume(row_groups.len()) {
         return None;
     }
 
@@ -625,9 +626,20 @@ fn reconcile_resident_footer(
         return None;
     }
 
+    let pk_leaf_idx = primary_key_leaf_index(parquet_meta.file_metadata().schema_descr());
+    let pk_bounds = if check_pk_bounds {
+        file.raw_primary_key_range().zip(pk_leaf_idx)
+    } else {
+        None
+    };
+    let mut checked_rows = 0usize;
     let mut all_exact_time = true;
-    let mut rg_bounds = Vec::with_capacity(parquet_meta.row_groups().len());
-    for rg in parquet_meta.row_groups() {
+    let mut rg_bounds = Vec::with_capacity(row_groups.len());
+    for rg in row_groups {
+        if !budget.check_deadline() {
+            return None;
+        }
+        checked_rows = checked_rows.checked_add(usize::try_from(rg.num_rows()).ok()?)?;
         if rg.num_rows() == 0 {
             rg_bounds.push(None);
             continue;
@@ -670,18 +682,8 @@ fn reconcile_resident_footer(
             }
             Some(_) => return None,
         }
-    }
-
-    let pk_leaf_idx = primary_key_leaf_index(parquet_meta.file_metadata().schema_descr());
-    if check_pk_bounds
-        && let (Some((raw_min, raw_max)), Some(pk_idx)) =
-            (file.raw_primary_key_range(), pk_leaf_idx)
-    {
-        for rg in parquet_meta.row_groups() {
-            if rg.num_rows() == 0 {
-                continue;
-            }
-            match rg.column(pk_idx).statistics() {
+        if let Some(((raw_min, raw_max), pk_idx)) = &pk_bounds {
+            match rg.column(*pk_idx).statistics() {
                 Some(ParquetStatistics::ByteArray(stats)) => {
                     if let (Some(low), Some(high)) = (stats.min_bytes_opt(), stats.max_bytes_opt())
                         && stats.min_is_exact()
@@ -695,6 +697,9 @@ fn reconcile_resident_footer(
                 Some(_) => return None,
             }
         }
+    }
+    if checked_rows != manifest_rows {
+        return None;
     }
 
     Some(ReconciledFooter {
@@ -714,25 +719,50 @@ fn plan_not_null_checks(
     sst: &CachedSstMeta,
     current_metadata: &RegionMetadata,
     required_not_null_col_ids: &BTreeSet<ColumnId>,
+    budget: &BudgetTracker,
 ) -> Option<NotNullFilePlan> {
+    if !budget.check_deadline() {
+        return None;
+    }
     if required_not_null_col_ids.is_empty() {
         return Some(NotNullFilePlan::CheckLeaves(Vec::new()));
     }
     let parquet_meta = sst.parquet_metadata();
     let schema_descr = parquet_meta.file_metadata().schema_descr();
-    let num_root_cols = schema_descr.root_schema().get_fields().len();
+    let root_fields = schema_descr.root_schema().get_fields();
     let sst_region = sst.region_metadata();
-    let is_legacy = FlatReadFormat::is_legacy_format(&sst_region, num_root_cols, "").ok()?;
-    let flat_indices = (!is_legacy).then(|| sst_column_id_indices(&sst_region));
+    let is_legacy = FlatReadFormat::is_legacy_format(&sst_region, root_fields.len(), "").ok()?;
+    let mut root_indices = HashMap::with_capacity(required_not_null_col_ids.len());
+    for (root_idx, col_id) in sst_column_ids(&sst_region, !is_legacy).enumerate() {
+        if !budget.check_deadline() {
+            return None;
+        }
+        if required_not_null_col_ids.contains(&col_id) {
+            root_indices.insert(col_id, root_idx);
+        }
+    }
 
     let mut zero_rows = false;
-    let mut leaves = Vec::with_capacity(required_not_null_col_ids.len());
+    let mut remaining_roots = HashSet::with_capacity(root_indices.len());
 
     for &col_id in required_not_null_col_ids {
+        if !budget.check_deadline() {
+            return None;
+        }
         let current_col = current_metadata.column_by_id(col_id)?;
         let Some(sst_col) = sst_region.column_by_id(col_id) else {
             // Schema evolution: column was added (or dropped & re-added with a new ColumnId)
             // after this SST was written.
+            if current_col.column_schema.is_default_impure() {
+                return None;
+            }
+            if current_col.column_schema.data_type.is_json2() {
+                if current_col.column_schema.is_nullable() {
+                    zero_rows = true;
+                    continue;
+                }
+                return None;
+            }
             match current_col.column_schema.create_default() {
                 Ok(Some(val)) if val.is_null() => {
                     zero_rows = true;
@@ -747,35 +777,35 @@ fn plan_not_null_checks(
             return None;
         }
 
-        let root_idx = if is_legacy {
-            match sst_col.semantic_type {
-                // Default PrimaryKey format stores tags inside `__primary_key` without per-tag null_count.
-                SemanticType::Tag => return None,
-                SemanticType::Field => sst_region
-                    .field_columns()
-                    .position(|c| c.column_id == col_id)?,
-                SemanticType::Timestamp => sst_region.field_columns().count(),
-            }
-        } else {
-            if sst_region.primary_key_encoding == PrimaryKeyEncoding::Sparse
-                && sst_col.semantic_type == SemanticType::Tag
-            {
-                return None;
-            }
-            *flat_indices.as_ref()?.get(&col_id)?
-        };
-
-        if schema_descr
-            .root_schema()
-            .get_fields()
-            .get(root_idx)?
-            .name()
-            != sst_col.column_schema.name
+        // Encoded tags have no per-tag null count.
+        if sst_col.semantic_type == SemanticType::Tag
+            && (is_legacy || sst_region.primary_key_encoding == PrimaryKeyEncoding::Sparse)
         {
             return None;
         }
-        let leaf_idx = scalar_leaf_index(schema_descr, root_idx)?;
-        leaves.push(leaf_idx);
+        let root_idx = *root_indices.get(&col_id)?;
+        let root = root_fields.get(root_idx)?;
+        if root.name() != sst_col.column_schema.name || !root.is_primitive() {
+            return None;
+        }
+        remaining_roots.insert(root_idx);
+    }
+
+    // Each scalar root has one physical leaf. Resolve the selected roots in one pass.
+    let mut leaves = Vec::with_capacity(remaining_roots.len());
+    for leaf_idx in 0..schema_descr.num_columns() {
+        if remaining_roots.is_empty() {
+            break;
+        }
+        if !budget.check_deadline() {
+            return None;
+        }
+        if remaining_roots.remove(&schema_descr.get_column_root_idx(leaf_idx)) {
+            leaves.push(leaf_idx);
+        }
+    }
+    if !remaining_roots.is_empty() {
+        return None;
     }
 
     if zero_rows {
@@ -785,11 +815,17 @@ fn plan_not_null_checks(
     }
 }
 
-fn row_group_leaves_have_zero_nulls(rg: &RowGroupMetaData, leaves: &[usize]) -> bool {
+fn row_group_leaves_have_zero_nulls(
+    rg: &RowGroupMetaData,
+    leaves: &[usize],
+    budget: &BudgetTracker,
+) -> bool {
     leaves.iter().all(|&leaf_idx| {
-        rg.column(leaf_idx)
-            .statistics()
-            .is_some_and(|stat| stat.null_count_opt() == Some(0))
+        budget.check_deadline()
+            && rg
+                .column(leaf_idx)
+                .statistics()
+                .is_some_and(|stat| stat.null_count_opt() == Some(0))
     })
 }
 
@@ -872,7 +908,7 @@ async fn estimate_files<'a>(
         // Candidate SST eligibility guards (P0-1 & Legacy SST Policy 1):
         if !file.meta_ref().format.is_parquet()
             || file.num_rows() == 0
-            || !partition_expr_matches(region_partition_expr, file)
+            || !file.meta_ref().rows_match_partition(region_partition_expr)
         {
             return None;
         }
@@ -908,11 +944,14 @@ async fn estimate_files<'a>(
 
         let Some(sst) = resident else {
             // Cold cache or compact-only entry: zero decodes, zero I/O.
+            if file_key_class == KeyClassification::Disjoint {
+                continue;
+            }
             if !parsed.required_not_null_col_ids.is_empty() {
                 return None;
             }
             match file_key_class {
-                KeyClassification::Disjoint => continue,
+                KeyClassification::Disjoint => unreachable!(),
                 KeyClassification::AllMatch => {
                     let (hit, total) = parsed.window.overlap_ticks(f_min, f_max)?;
                     acc.add_unit(manifest_rows, hit, total)?;
@@ -924,30 +963,28 @@ async fn estimate_files<'a>(
 
         let reconciled = reconcile_resident_footer(
             file,
-            f_min,
-            f_max,
+            (f_min, f_max),
             &sst,
             current_metadata,
             parsed.time_unit,
             parsed.leading_tag_eq.is_some(),
+            budget,
         )?;
-        let parquet_meta = sst.parquet_metadata();
-        if !budget.consume(parquet_meta.row_groups().len()) {
-            return None;
+        if file_key_class == KeyClassification::Disjoint {
+            continue;
         }
+
+        let parquet_meta = sst.parquet_metadata();
 
         let not_null_leaves = match plan_not_null_checks(
             &sst,
             current_metadata,
             &parsed.required_not_null_col_ids,
+            budget,
         )? {
             NotNullFilePlan::ZeroRows => continue,
             NotNullFilePlan::CheckLeaves(leaves) => leaves,
         };
-
-        if file_key_class == KeyClassification::Disjoint {
-            continue;
-        }
 
         // Prefer row-group-level model when all non-empty row groups have exact time bounds;
         // never mix row-group and file-level estimates within one file.
@@ -956,6 +993,9 @@ async fn estimate_files<'a>(
             let mut fallback_to_file_level = false;
 
             for (rg, maybe_bounds) in parquet_meta.row_groups().iter().zip(rg_time_bounds.iter()) {
+                if !budget.check_deadline() {
+                    return None;
+                }
                 let rg_rows = u64::try_from(rg.num_rows()).ok()?;
                 if rg_rows == 0 {
                     continue;
@@ -990,7 +1030,7 @@ async fn estimate_files<'a>(
                     }
                 }
 
-                if !row_group_leaves_have_zero_nulls(rg, &not_null_leaves) {
+                if !row_group_leaves_have_zero_nulls(rg, &not_null_leaves, budget) {
                     return None;
                 }
 
@@ -1008,9 +1048,14 @@ async fn estimate_files<'a>(
         if file_key_class != KeyClassification::AllMatch {
             return None;
         }
-        for rg in parquet_meta.row_groups() {
-            if rg.num_rows() > 0 && !row_group_leaves_have_zero_nulls(rg, &not_null_leaves) {
-                return None;
+        if !not_null_leaves.is_empty() {
+            for rg in parquet_meta.row_groups() {
+                if !budget.check_deadline()
+                    || (rg.num_rows() > 0
+                        && !row_group_leaves_have_zero_nulls(rg, &not_null_leaves, budget))
+                {
+                    return None;
+                }
             }
         }
         let (hit, total) = parsed.window.overlap_ticks(f_min, f_max)?;
@@ -1026,8 +1071,6 @@ async fn estimate_files<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use datafusion_expr::{Cast, col, lit};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema};
@@ -1036,6 +1079,7 @@ mod tests {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+    use store_api::region_engine::ScanColumnBinding;
     use store_api::storage::{FileId, RegionId};
     use table::predicate::build_time_range_predicate;
 
@@ -1293,6 +1337,7 @@ mod tests {
         .unwrap();
         let mut parquet_bytes = Vec::new();
         let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_key_value_metadata(Some(vec![KeyValue::new(
                 PARQUET_METADATA_KEY.to_string(),
@@ -1427,5 +1472,290 @@ mod tests {
             eval_with_meta(readded_non_null_meta, vec![col("k").is_not_null()]).await,
             Some(4)
         );
+
+        // 5. [P1-2] ADD COLUMN k (id=6, impure function default `now()`): must return None without
+        //    evaluating the impure default constraint at planning time!
+        let mut impure_default_builder = RegionMetadataBuilder::new(region_id);
+        impure_default_builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("k0", ConcreteDataType::string_datatype(), true),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "k",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    true,
+                )
+                .with_default_constraint(Some(ColumnDefaultConstraint::Function(
+                    "now()".to_string(),
+                )))
+                .unwrap(),
+                semantic_type: SemanticType::Field,
+                column_id: 6,
+            })
+            .primary_key(vec![1]);
+        let impure_default_meta = Arc::new(impure_default_builder.build().unwrap());
+        assert_eq!(
+            eval_with_meta(impure_default_meta, vec![col("k").is_not_null()]).await,
+            None
+        );
+
+        // 6. [P1-2] Missing `Json2` column on older SST: nullable `Json2` pads NULL -> Some(0);
+        //    non-nullable `Json2` -> None.
+        let make_json2_meta = |nullable: bool, col_id: ColumnId| {
+            let mut b = RegionMetadataBuilder::new(region_id);
+            b.push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("k0", ConcreteDataType::string_datatype(), true),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "k",
+                    ConcreteDataType::Json(datatypes::types::JsonType::null()),
+                    nullable,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: col_id,
+            })
+            .primary_key(vec![1]);
+            Arc::new(b.build().unwrap())
+        };
+        assert_eq!(
+            eval_with_meta(make_json2_meta(true, 7), vec![col("k").is_not_null()]).await,
+            Some(0)
+        );
+        assert_eq!(
+            eval_with_meta(make_json2_meta(false, 8), vec![col("k").is_not_null()]).await,
+            None
+        );
+
+        // A resident disjoint SST still reconciles its footer before skipping IS NOT NULL.
+        let file_with_pk = FileHandle::new(
+            FileMeta {
+                region_id,
+                file_id: file.file_id().file_id(),
+                num_rows: 4,
+                time_range: (Timestamp::new_millisecond(0), Timestamp::new_millisecond(3)),
+                primary_key_min: Some(pk_bytes.clone().into()),
+                primary_key_max: Some(pk_bytes.into()),
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let disjoint_filters = vec![col("k0").eq(lit("other_dev")), col("k0").is_not_null()];
+        let mapper = FlatProjectionMapper::new(&old_meta, [0, 1, 2]).unwrap();
+        let hot_input = ScanInput::builder(env.access_layer.clone(), mapper)
+            .with_append_mode(true)
+            .with_cache(cache_strategy.clone())
+            .with_files(vec![file_with_pk.clone()])
+            .with_predicate(PredicateGroup::new(&old_meta, &disjoint_filters).unwrap())
+            .with_time_range(Some(build_time_range_predicate(
+                "ts",
+                TimeUnit::Millisecond,
+                &disjoint_filters,
+            )))
+            .build();
+        let parsed = ParsedFilters::parse(&old_meta, &disjoint_filters).unwrap();
+        let consumed = Arc::new(AtomicUsize::new(0));
+        // A manifest unit on its own cannot fund access to the resident row groups.
+        let mut tight_budget = BudgetTracker::new(None, Some(1), Some(consumed.clone()));
+        assert_eq!(
+            estimate_files(
+                &old_meta,
+                hot_input.primary_key_mapper(),
+                None,
+                &cache_strategy,
+                [&file_with_pk].into_iter(),
+                &parsed,
+                &mut tight_budget,
+            )
+            .await,
+            None
+        );
+        assert_eq!(consumed.load(Ordering::Relaxed), 1);
+        consumed.store(0, Ordering::Relaxed);
+        let mut footer_budget = BudgetTracker::new(None, Some(3), Some(consumed.clone()));
+        assert_eq!(
+            estimate_files(
+                &old_meta,
+                hot_input.primary_key_mapper(),
+                None,
+                &cache_strategy,
+                [&file_with_pk].into_iter(),
+                &parsed,
+                &mut footer_budget,
+            )
+            .await,
+            Some(0)
+        );
+        assert_eq!(consumed.load(Ordering::Relaxed), 3);
+
+        // Cold-cache disjoint SST (new random FileId absent from CacheManager) with `k IS NOT NULL`:
+        let cold_disjoint_file = FileHandle::new(
+            FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                num_rows: 4,
+                time_range: (Timestamp::new_millisecond(0), Timestamp::new_millisecond(3)),
+                primary_key_min: Some(
+                    pk_codec
+                        .encode([ValueRef::String("dev1")].into_iter())
+                        .unwrap()
+                        .into(),
+                ),
+                primary_key_max: Some(
+                    pk_codec
+                        .encode([ValueRef::String("dev1")].into_iter())
+                        .unwrap()
+                        .into(),
+                ),
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let cold_filters = vec![col("k0").eq(lit("other_dev")), col("k").is_not_null()];
+        let cold_parsed = ParsedFilters::parse(&old_meta, &cold_filters).unwrap();
+        let mut cold_budget = BudgetTracker::unbounded();
+        assert_eq!(
+            estimate_files(
+                &old_meta,
+                hot_input.primary_key_mapper(),
+                None,
+                &cache_strategy,
+                [cold_disjoint_file].iter(),
+                &cold_parsed,
+                &mut cold_budget,
+            )
+            .await,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_expected_columns_require_matching_id_role_and_nullability() {
+        let region_id = RegionId::new(1, 77);
+        let mut builder = RegionMetadataBuilder::new(region_id);
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "device_id",
+                    ConcreteDataType::int64_datatype(),
+                    true,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: 2,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 3,
+            })
+            .primary_key(vec![1]);
+        let meta = builder.build().unwrap();
+
+        // Matching nullability (including Dictionary(UInt32, Utf8) for Tag) -> accepted.
+        let dict_utf8 = ArrowDataType::Dictionary(
+            Box::new(ArrowDataType::UInt32),
+            Box::new(ArrowDataType::Utf8),
+        );
+        let device = ExpectedScanColumn {
+            name: "device_id".to_string(),
+            binding: ScanColumnBinding {
+                column_id: 2,
+                semantic_type: SemanticType::Field,
+            },
+            data_type: ArrowDataType::Int64,
+            is_nullable: true,
+        };
+        assert!(expected_columns_match(
+            &meta,
+            &[
+                ExpectedScanColumn {
+                    name: "host".to_string(),
+                    binding: ScanColumnBinding {
+                        column_id: 1,
+                        semantic_type: SemanticType::Tag,
+                    },
+                    data_type: dict_utf8,
+                    is_nullable: true,
+                },
+                device.clone(),
+            ]
+        ));
+
+        // Caller expects `device_id` NOT NULL while region metadata has `is_nullable = true` -> rejected!
+        assert!(!expected_columns_match(
+            &meta,
+            &[ExpectedScanColumn {
+                is_nullable: false,
+                ..device.clone()
+            }]
+        ));
+
+        for binding in [
+            ScanColumnBinding {
+                column_id: 4,
+                ..device.binding
+            },
+            ScanColumnBinding {
+                semantic_type: SemanticType::Tag,
+                ..device.binding
+            },
+        ] {
+            assert!(!expected_columns_match(
+                &meta,
+                &[ExpectedScanColumn {
+                    binding,
+                    ..device.clone()
+                }]
+            ));
+        }
+
+        // Reverse mismatch (`ts` is non-nullable in region metadata, caller expects nullable) -> rejected!
+        assert!(!expected_columns_match(
+            &meta,
+            &[ExpectedScanColumn {
+                name: "ts".to_string(),
+                binding: ScanColumnBinding {
+                    column_id: 3,
+                    semantic_type: SemanticType::Timestamp,
+                },
+                data_type: ArrowDataType::Timestamp(
+                    datatypes::arrow::datatypes::TimeUnit::Millisecond,
+                    None
+                ),
+                is_nullable: true,
+            }]
+        ));
     }
 }

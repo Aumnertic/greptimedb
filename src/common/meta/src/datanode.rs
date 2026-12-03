@@ -88,6 +88,12 @@ pub struct RegionStat {
     pub role: RegionRole,
     /// The number of rows
     pub num_rows: u64,
+    /// Whether this heartbeat reported a complete row count for the region.
+    #[serde(default, skip_serializing_if = "store_api::is_false")]
+    pub has_complete_row_count: bool,
+    /// Partition expression version reported by the region's statistics sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_expr_version: Option<u64>,
     /// The size of the memtable in bytes.
     pub memtable_size: u64,
     /// The size of the manifest in bytes.
@@ -337,6 +343,8 @@ impl From<&api::v1::meta::RegionStat> for RegionStat {
             engine: value.engine.clone(),
             role: RegionRole::from(value.role()),
             num_rows: region_stat.num_rows,
+            has_complete_row_count: region_stat.has_complete_row_count,
+            partition_expr_version: region_stat.partition_expr_version,
             memtable_size: region_stat.memtable_size,
             manifest_size: region_stat.manifest_size,
             sst_size: region_stat.sst_size,
@@ -599,6 +607,8 @@ mod tests {
                 engine: "mito".to_string(),
                 role: RegionRole::Leader,
                 num_rows: 0,
+                has_complete_row_count: false,
+                partition_expr_version: None,
                 memtable_size: 0,
                 manifest_size: 0,
                 sst_size: 0,
@@ -799,16 +809,19 @@ mod tests {
         );
         let statistic: RegionStatistic = serde_json::from_slice(legacy_statistic).unwrap();
         assert!(!statistic.has_pending_tails);
+        assert!(!statistic.has_complete_row_count);
         // A false flag is not written, so the encoding stays as it was.
         assert_eq!(serde_json::to_vec(&statistic).unwrap(), legacy_statistic);
         let stat: RegionStat = serde_json::from_slice(legacy_stat).unwrap();
         assert!(!stat.has_pending_tails);
+        assert!(!stat.has_complete_row_count);
         assert_eq!(serde_json::to_vec(&stat).unwrap(), legacy_stat);
 
         // A true flag is written under this key, which readers that support the flag decode;
         // older readers ignore it.
         let statistic = RegionStatistic {
             has_pending_tails: true,
+            has_complete_row_count: true,
             ..statistic
         };
         let encoded = serde_json::to_value(&statistic).unwrap();
@@ -828,9 +841,36 @@ mod tests {
         );
         let stat = RegionStat::from(&region);
         assert!(stat.has_pending_tails);
+        assert!(stat.has_complete_row_count);
         let stored: RegionStat =
             serde_json::from_slice(&serde_json::to_vec(&stat).unwrap()).unwrap();
         assert_eq!(stored, stat);
+    }
+
+    #[test]
+    fn test_region_statistic_partition_version_wire() {
+        let legacy = include_str!(
+            "../../../../tests/compatibility/wire/region_statistic_partition/legacy_complete_statistic.json"
+        ).trim_end();
+        let mut statistic = RegionStatistic::deserialize_from_slice(legacy.as_bytes()).unwrap();
+        assert!(statistic.has_complete_row_count);
+        assert_eq!(statistic.partition_expr_version, None);
+        assert_eq!(statistic.serialize_to_vec().unwrap(), legacy.as_bytes());
+
+        let mut region = api::v1::meta::RegionStat::default();
+        for version in [None, Some(0), Some(42)] {
+            statistic.partition_expr_version = version;
+            region.extensions.insert(
+                REGION_STATISTIC_KEY.to_string(),
+                statistic.serialize_to_vec().unwrap(),
+            );
+            let stat = RegionStat::from(&region);
+            assert!(stat.has_complete_row_count);
+            assert_eq!(stat.partition_expr_version, version);
+            let stored: RegionStat =
+                serde_json::from_slice(&serde_json::to_vec(&stat).unwrap()).unwrap();
+            assert_eq!(stored, stat);
+        }
     }
 
     #[test]
