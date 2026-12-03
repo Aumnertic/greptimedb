@@ -91,6 +91,9 @@ pub struct RegionStat {
     /// Whether this heartbeat reported a complete row count for the region.
     #[serde(default, skip_serializing_if = "store_api::is_false")]
     pub has_complete_row_count: bool,
+    /// Partition expression version reported by the region's statistics sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_expr_version: Option<u64>,
     /// The size of the memtable in bytes.
     pub memtable_size: u64,
     /// The size of the manifest in bytes.
@@ -341,6 +344,7 @@ impl From<&api::v1::meta::RegionStat> for RegionStat {
             role: RegionRole::from(value.role()),
             num_rows: region_stat.num_rows,
             has_complete_row_count: region_stat.has_complete_row_count,
+            partition_expr_version: region_stat.partition_expr_version,
             memtable_size: region_stat.memtable_size,
             manifest_size: region_stat.manifest_size,
             sst_size: region_stat.sst_size,
@@ -604,6 +608,7 @@ mod tests {
                 role: RegionRole::Leader,
                 num_rows: 0,
                 has_complete_row_count: false,
+                partition_expr_version: None,
                 memtable_size: 0,
                 manifest_size: 0,
                 sst_size: 0,
@@ -840,6 +845,32 @@ mod tests {
         let stored: RegionStat =
             serde_json::from_slice(&serde_json::to_vec(&stat).unwrap()).unwrap();
         assert_eq!(stored, stat);
+    }
+
+    #[test]
+    fn test_region_statistic_partition_version_wire() {
+        let legacy = include_str!(
+            "../../../../tests/compatibility/wire/region_statistic_partition/legacy_complete_statistic.json"
+        ).trim_end();
+        let mut statistic = RegionStatistic::deserialize_from_slice(legacy.as_bytes()).unwrap();
+        assert!(statistic.has_complete_row_count);
+        assert_eq!(statistic.partition_expr_version, None);
+        assert_eq!(statistic.serialize_to_vec().unwrap(), legacy.as_bytes());
+
+        let mut region = api::v1::meta::RegionStat::default();
+        for version in [None, Some(0), Some(42)] {
+            statistic.partition_expr_version = version;
+            region.extensions.insert(
+                REGION_STATISTIC_KEY.to_string(),
+                statistic.serialize_to_vec().unwrap(),
+            );
+            let stat = RegionStat::from(&region);
+            assert!(stat.has_complete_row_count);
+            assert_eq!(stat.partition_expr_version, version);
+            let stored: RegionStat =
+                serde_json::from_slice(&serde_json::to_vec(&stat).unwrap()).unwrap();
+            assert_eq!(stored, stat);
+        }
     }
 
     #[test]

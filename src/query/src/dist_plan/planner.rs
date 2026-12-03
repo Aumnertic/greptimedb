@@ -274,8 +274,8 @@ impl ExtensionPlanner for DistExtensionPlanner {
                 .config()
                 .get_extension::<JoinEstimateQueryScope>()
             && let Some(table_info) = &captured_table_info
-            && scope.is_eligible(occurrence_key_for_node(node, merge_scan))
             && Instant::now() < scope.deadline
+            && let Some(validated_plan) = scope.scan(occurrence_key_for_node(node, merge_scan))
             && is_append_only_mito_table(table_info)
             && !query_context_has_sequence_or_flow_fences(&query_ctx)
             && scope.try_reserve_regions(regions.len())
@@ -288,6 +288,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
                     table_info,
                     regions: &regions,
                     plan: &region_plan,
+                    validated_plan,
                     query_ctx: &query_ctx,
                     deadline: scope.deadline,
                     peer_semaphore: &scope.peer_semaphore,

@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use common_meta::key::table_route::PhysicalTableRouteValue;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
-use common_query::request::QueryRequest;
+use common_query::request::{QueryRequest, ValidatedScanSubplan};
 use common_recordbatch::SendableRecordBatchStream;
 use datafusion_expr::LogicalPlan;
 use partition::manager::PartitionRuleManagerRef;
@@ -102,6 +102,8 @@ pub struct RegionScanEstimateContext<'a> {
     pub regions: &'a [RegionId],
     /// Remote scan subplan (`MergeScanLogicalPlan::input()`).
     pub plan: &'a LogicalPlan,
+    /// Predicates and fetch vetted once during JOIN admission for this occurrence.
+    pub validated_plan: &'a ValidatedScanSubplan,
     /// Outgoing query context (verified free of experimental planning extensions).
     pub query_ctx: &'a QueryContextRef,
     /// Shared per-query planning deadline.

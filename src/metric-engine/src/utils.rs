@@ -69,6 +69,7 @@ fn merge_region_statistic(
         num_rows: metadata_stat.num_rows + data_stat.num_rows,
         // The combined count includes metadata rows, outside the data time range.
         has_complete_row_count: false,
+        partition_expr_version: None,
         memtable_size: metadata_stat.memtable_size + data_stat.memtable_size,
         wal_size: metadata_stat.wal_size + data_stat.wal_size,
         manifest_size: metadata_stat.manifest_size + data_stat.manifest_size,

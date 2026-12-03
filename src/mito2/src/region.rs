@@ -987,6 +987,7 @@ impl MitoRegion {
         RegionStatistic {
             num_rows,
             has_complete_row_count,
+            partition_expr_version: Some(version.metadata.partition_expr_version),
             memtable_size: memtable_usage,
             wal_size: wal_usage,
             manifest_size: manifest_usage,

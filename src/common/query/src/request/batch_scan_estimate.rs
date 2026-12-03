@@ -12,13 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use api::v1::region::RegionRequestHeader;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_expr::{LogicalPlan, LogicalPlanBuilder};
-use datatypes::arrow::datatypes::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
+use datafusion_common::{Column, ScalarValue};
+use datafusion_expr::expr::Cast;
+use datafusion_expr::{
+    BinaryExpr, Expr, FetchType, LogicalPlan, LogicalPlanBuilder, Operator, SkipType, TableScan,
+};
+use datatypes::arrow::datatypes::{
+    DataType as ArrowDataType, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+};
 use datatypes::arrow::ipc::{convert, writer};
 use prost::Message;
 use serde::{Deserialize, Serialize};
@@ -29,6 +36,13 @@ use crate::request::base64_serde;
 
 /// Current wire version for Flight `GetFlightInfo` batch scan estimation payloads.
 pub const BATCH_SCAN_ESTIMATE_WIRE_VERSION: u32 = 2;
+
+const MAX_SCAN_ESTIMATE_CONJUNCTS: usize = 256;
+const MAX_SCAN_ESTIMATE_OPERAND_BYTES: usize = 4 * 1024;
+const MAX_SCAN_ESTIMATE_SORT_KEYS: usize = 256;
+const MAX_FLIGHT_ESTIMATE_PLAN_BYTES: usize = 64 * 1024;
+const MAX_FLIGHT_ESTIMATE_SCHEMA_BYTES: usize = 128 * 1024;
+const MAX_FLIGHT_ESTIMATE_FIELD_COMPARISONS: usize = 256 * 1024;
 
 /// In-memory request to estimate expected output rows for a batch of regions of one table
 /// sharing the same remote scan subplan.
@@ -87,6 +101,245 @@ impl BatchScanEstimateRequest {
             max_work_units: Some(128),
         }
     }
+}
+
+/// Static predicates and the per-region row cap shared by scan estimators.
+#[derive(Debug)]
+pub struct ValidatedScanSubplan {
+    /// Deduplicated, unqualified conjuncts in scan order.
+    pub filters: Vec<Expr>,
+    /// The smallest fetch accepted by the scan estimator.
+    pub per_region_limit: Option<usize>,
+}
+
+/// Accepts a single table scan under supported static predicates, column projections,
+/// aliases and column sorts. A fetch can appear only above all explicit filters, and a
+/// limit must have zero skip. Visits column references in wrappers and predicates.
+pub fn validate_scan_estimate_plan<'a>(
+    mut plan: &'a LogicalPlan,
+    deadline: Instant,
+    mut visit_column: impl FnMut(&'a str),
+) -> Option<(ValidatedScanSubplan, &'a TableScan)> {
+    let mut seen_filter = false;
+    let mut per_region_limit = None;
+    let mut predicates = Vec::new();
+    let mut remaining_sort_keys = MAX_SCAN_ESTIMATE_SORT_KEYS;
+    let mut cap_fetch = |fetch: usize| {
+        per_region_limit = Some(per_region_limit.map_or(fetch, |bound: usize| bound.min(fetch)));
+    };
+
+    loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match plan {
+            LogicalPlan::Limit(limit) => {
+                if seen_filter || !matches!(limit.get_skip_type(), Ok(SkipType::Literal(0))) {
+                    return None;
+                }
+                match limit.get_fetch_type().ok()? {
+                    FetchType::Literal(Some(fetch)) => cap_fetch(fetch),
+                    FetchType::Literal(None) => {}
+                    _ => return None,
+                }
+                plan = &limit.input;
+            }
+            LogicalPlan::Sort(sort) => {
+                if let Some(fetch) = sort.fetch {
+                    if seen_filter {
+                        return None;
+                    }
+                    cap_fetch(fetch);
+                }
+                remaining_sort_keys = remaining_sort_keys.checked_sub(sort.expr.len())?;
+                for expr in &sort.expr {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    let Expr::Column(col) = &expr.expr else {
+                        return None;
+                    };
+                    if col.name.len() > MAX_SCAN_ESTIMATE_OPERAND_BYTES {
+                        return None;
+                    }
+                    visit_column(&col.name);
+                }
+                plan = &sort.input;
+            }
+            LogicalPlan::SubqueryAlias(alias) => plan = &alias.input,
+            LogicalPlan::Projection(proj) => {
+                for expr in &proj.expr {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    let column = match expr {
+                        Expr::Column(col) => col,
+                        Expr::Alias(alias) => match alias.expr.as_ref() {
+                            Expr::Column(col) if !seen_filter || alias.name == col.name => col,
+                            _ => return None,
+                        },
+                        _ => return None,
+                    };
+                    visit_column(&column.name);
+                }
+                plan = &proj.input;
+            }
+            LogicalPlan::Filter(filter) => {
+                seen_filter = true;
+                predicates.push(&filter.predicate);
+                plan = &filter.input;
+            }
+            LogicalPlan::TableScan(scan) => {
+                if let Some(fetch) = scan.fetch {
+                    if seen_filter {
+                        return None;
+                    }
+                    cap_fetch(fetch);
+                }
+                let filters = normalize_scan_predicates(
+                    predicates.into_iter().chain(&scan.filters),
+                    deadline,
+                    &mut visit_column,
+                )?;
+                return (Instant::now() < deadline).then_some((
+                    ValidatedScanSubplan {
+                        filters,
+                        per_region_limit,
+                    },
+                    scan,
+                ));
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn normalize_scan_predicates<'a>(
+    predicates: impl IntoIterator<Item = &'a Expr>,
+    deadline: Instant,
+    visit_column: &mut impl FnMut(&'a str),
+) -> Option<Vec<Expr>> {
+    let mut pending = Vec::new();
+    let mut seen = HashSet::new();
+    let mut filters = Vec::new();
+    let mut conjuncts = 0;
+    for predicate in predicates {
+        pending.push(predicate);
+        while let Some(expr) = pending.pop() {
+            // Every pending expression yields at least one conjunct. This also
+            // bounds the split stack and any rehash of the deduplication set.
+            if conjuncts + pending.len() >= MAX_SCAN_ESTIMATE_CONJUNCTS
+                || Instant::now() >= deadline
+            {
+                return None;
+            }
+            if let Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::And,
+                right,
+            }) = expr
+            {
+                pending.push(right);
+                pending.push(left);
+                continue;
+            }
+            conjuncts += 1;
+            let normalized = normalize_scan_conjunct(expr, visit_column)?;
+            if seen.insert(normalized.clone()) {
+                filters.push(normalized);
+            }
+        }
+    }
+    Some(filters)
+}
+
+// The estimators consume boolean constants, column null checks, time comparisons,
+// and equality on the leading tag (including a lossless UTF-8 cast). Inspect the
+// borrowed shape before copying any operands. The estimators use unqualified
+// names and literal values, so expression metadata and diagnostic spans are omitted.
+fn normalize_scan_conjunct<'a>(
+    expr: &'a Expr,
+    visit_column: &mut impl FnMut(&'a str),
+) -> Option<Expr> {
+    let mut normalize_column = |expr: &'a Expr| {
+        let Expr::Column(col) = expr else {
+            return None;
+        };
+        if col.name.len() > MAX_SCAN_ESTIMATE_OPERAND_BYTES {
+            return None;
+        }
+        visit_column(&col.name);
+        Some(Expr::Column(Column::new_unqualified(col.name.as_str())))
+    };
+
+    match expr {
+        Expr::Literal(value @ ScalarValue::Boolean(_), _) => {
+            Some(Expr::Literal(value.clone(), None))
+        }
+        Expr::IsNotNull(inner) => normalize_column(inner).map(Expr::is_not_null),
+        Expr::BinaryExpr(binary)
+            if matches!(
+                binary.op,
+                Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+            ) =>
+        {
+            let (column, scalar, literal_first) =
+                match (binary.left.as_ref(), binary.right.as_ref()) {
+                    (column, Expr::Literal(scalar, _)) => (column, scalar, false),
+                    (Expr::Literal(scalar, _), column) => (column, scalar, true),
+                    _ => return None,
+                };
+            if !scan_literal_is_bounded(scalar) {
+                return None;
+            }
+            let column = match column {
+                Expr::Cast(cast)
+                    if binary.op == Operator::Eq
+                        && cast.field.data_type() == &ArrowDataType::Utf8 =>
+                {
+                    Expr::Cast(Cast::new(
+                        Box::new(normalize_column(&cast.expr)?),
+                        ArrowDataType::Utf8,
+                    ))
+                }
+                _ => normalize_column(column)?,
+            };
+            let literal = Expr::Literal(scalar.clone(), None);
+            let (left, right) = if literal_first {
+                (literal, column)
+            } else {
+                (column, literal)
+            };
+            Some(Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(left),
+                binary.op,
+                Box::new(right),
+            )))
+        }
+        _ => None,
+    }
+}
+
+fn scan_literal_is_bounded(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::FixedSizeList(_)
+        | ScalarValue::List(_)
+        | ScalarValue::LargeList(_)
+        | ScalarValue::ListView(_)
+        | ScalarValue::LargeListView(_)
+        | ScalarValue::Struct(_)
+        | ScalarValue::Map(_)
+        | ScalarValue::Union(..)
+        | ScalarValue::RunEndEncoded(..) => return false,
+        ScalarValue::Dictionary(key, value)
+            if key.as_ref() != &ArrowDataType::UInt32
+                || !matches!(value.as_ref(), ScalarValue::Utf8(_)) =>
+        {
+            return false;
+        }
+        _ => {}
+    }
+    value.size() <= MAX_SCAN_ESTIMATE_OPERAND_BYTES
 }
 
 /// Wire payload carried inside `FlightDescriptor::cmd` for `GetFlightInfo` batch scan estimation.
@@ -163,6 +416,23 @@ impl BatchScanEstimateWireRequest {
             ));
         }
         Ok(decoded)
+    }
+
+    /// Bounds the work of decoding the captured schema and converting the Substrait plan.
+    /// The receiver must verify that the decoded schema has one field per column binding
+    /// before passing it to the plan decoder.
+    pub fn within_plan_decode_budget(&self) -> bool {
+        let plan_bytes = self.substrait_plan.len();
+        // DataFusion matches every ReadRel base-schema field against the entire
+        // captured schema before applying projection. Each encoded base-schema
+        // field needs at least two bytes for the tag and length of its Type
+        // message. This bounds the sum of field counts across all reads, including
+        // reads outside the main relation tree, without an extra protobuf decode.
+        let max_wire_fields = plan_bytes / 2;
+        self.schema_ipc_bytes.len() <= MAX_FLIGHT_ESTIMATE_SCHEMA_BYTES
+            && plan_bytes <= MAX_FLIGHT_ESTIMATE_PLAN_BYTES
+            && self.column_bindings.len().saturating_mul(max_wire_fields)
+                <= MAX_FLIGHT_ESTIMATE_FIELD_COMPARISONS
     }
 
     /// Decodes the optional [`RegionRequestHeader`] carried by this wire request.
@@ -260,9 +530,110 @@ mod tests {
     use std::collections::HashMap;
 
     use api::v1::SemanticType;
+    use datafusion_expr::{LogicalTableSource, col, lit};
     use datatypes::arrow::datatypes::{DataType, Field, TimeUnit};
 
     use super::*;
+
+    #[test]
+    fn scan_predicates_decline_large_conjuncts_before_copying_operands() {
+        let in_list = col("tag").in_list((0..4096).map(lit).collect(), false);
+        let large_literal = col("tag").eq(lit("x".repeat(MAX_SCAN_ESTIMATE_OPERAND_BYTES)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for expr in [in_list, large_literal] {
+            assert!(
+                normalize_scan_predicates([&expr], deadline, &mut |_| {
+                    panic!("unsupported conjunct should not visit columns")
+                })
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn scan_predicates_preserve_leading_tag_cast_and_bound_deduplication() {
+        let literal = Expr::Literal(
+            ScalarValue::Dictionary(
+                Box::new(DataType::UInt32),
+                Box::new(ScalarValue::Utf8(Some("tag value".to_string()))),
+            ),
+            None,
+        );
+        let tag_eq = |name| {
+            literal
+                .clone()
+                .eq(Expr::Cast(Cast::new(Box::new(col(name)), DataType::Utf8)))
+        };
+        let qualified = tag_eq("events.tag");
+        let unqualified = tag_eq("tag");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            normalize_scan_predicates([&qualified, &unqualified], deadline, &mut |_| {}),
+            Some(vec![unqualified.clone()])
+        );
+        assert!(
+            normalize_scan_predicates(
+                std::iter::repeat_n(&unqualified, MAX_SCAN_ESTIMATE_CONJUNCTS + 1),
+                deadline,
+                &mut |_| {}
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn scan_estimate_sort_preserves_column_fetch_and_declines_computed_keys() {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "tag",
+            DataType::Utf8,
+            false,
+        )]));
+        let input = Arc::new(
+            LogicalPlanBuilder::scan("events", Arc::new(LogicalTableSource::new(schema)), None)
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let plan = |expr: Expr| {
+            LogicalPlan::Sort(datafusion_expr::logical_plan::Sort {
+                expr: vec![expr.sort(true, false)],
+                input: input.clone(),
+                fetch: Some(3),
+            })
+        };
+        let column_sort = plan(col("tag"));
+        let (validated, _) = validate_scan_estimate_plan(&column_sort, deadline, |_| {}).unwrap();
+        assert_eq!(validated.per_region_limit, Some(3));
+
+        let computed_sort = plan(col("tag").eq(lit("x".repeat(MAX_SCAN_ESTIMATE_OPERAND_BYTES))));
+        assert!(validate_scan_estimate_plan(&computed_sort, deadline, |_| {}).is_none());
+    }
+
+    #[test]
+    fn scan_estimate_flight_budget_charges_captured_and_encoded_fields() {
+        let binding = ScanColumnBinding {
+            column_id: 0,
+            semantic_type: SemanticType::Tag,
+        };
+        let mut wire = BatchScanEstimateWireRequest {
+            version: BATCH_SCAN_ESTIMATE_WIRE_VERSION,
+            header_bytes: None,
+            table_id: 1024,
+            schema_ipc_bytes: Vec::new(),
+            column_bindings: vec![binding; 256],
+            region_ids: Vec::new(),
+            substrait_plan: vec![0; MAX_FLIGHT_ESTIMATE_FIELD_COMPARISONS / 256 * 2],
+            timeout_micros: 1000,
+            max_work_units: None,
+        };
+        assert!(wire.within_plan_decode_budget());
+        wire.column_bindings.push(binding);
+        assert!(!wire.within_plan_decode_budget());
+        wire.column_bindings.pop();
+        wire.substrait_plan.extend([0, 0]);
+        assert!(!wire.within_plan_decode_budget());
+    }
 
     #[test]
     fn wire_request_and_response_roundtrip() {

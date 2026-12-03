@@ -23,10 +23,12 @@ use catalog::information_schema::InformationExtensionRef;
 use client::region::{
     build_remote_dyn_filter_unregister_request, build_remote_dyn_filter_update_request,
 };
+use common_base::hash::partition_expr_version;
 use common_error::ext::BoxedError;
 use common_meta::distributed_time_constants::default_distributed_time_constants;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
+use common_meta::rpc::router::Region;
 use common_query::request::{BatchScanEstimateRequest, QueryRequest};
 use common_telemetry::tracing_context::TracingContext;
 use common_telemetry::warn;
@@ -34,9 +36,8 @@ use common_time::util as time_util;
 use futures::future::join_all;
 use partition::manager::PartitionRuleManagerRef;
 use query::dist_plan::{
-    RegionStatSnapshotCache, RegionStatSnapshotCacheRef, estimate_heartbeat_uniform_rows,
+    HeartbeatScanEstimate, RegionStatSnapshotCache, RegionStatSnapshotCacheRef,
     merge_all_or_nothing_region_estimates, query_context_has_sequence_or_flow_fences,
-    remote_scan_estimate_cap,
 };
 use query::error::{RegionQuerySnafu, Result as QueryResult};
 use query::options::{JoinEstimateMode, JoinEstimateRuntimeOverride};
@@ -44,7 +45,6 @@ use query::region_query::{RegionQueryHandler, RegionQueryTarget, RegionScanEstim
 use session::ReadPreference;
 use snafu::ResultExt;
 use store_api::region_engine::ScanColumnBinding;
-use store_api::storage::RegionId;
 use table::metadata::TableInfo;
 use tokio::time::Instant as TokioInstant;
 use tokio_util::task::AbortOnDropHandle;
@@ -293,7 +293,7 @@ impl FrontendRegionQueryHandler {
         }
 
         // Visit routes until all selected regions have a leader. A miss declines the whole side.
-        let mut peer_batches: BTreeMap<u64, (Peer, Vec<RegionId>)> = BTreeMap::new();
+        let mut peer_batches: BTreeMap<u64, (Peer, Vec<&Region>)> = BTreeMap::new();
         for route in &ctx.physical_table_route.region_routes {
             if Instant::now() >= deadline {
                 return None;
@@ -307,7 +307,7 @@ impl FrontendRegionQueryHandler {
                 .entry(peer.id)
                 .or_insert_with(|| (peer.clone(), Vec::new()))
                 .1
-                .push(region_id);
+                .push(&route.region);
             if remaining.is_empty() {
                 break;
             }
@@ -316,30 +316,29 @@ impl FrontendRegionQueryHandler {
             return None;
         }
 
-        let per_region_cap = remote_scan_estimate_cap(ctx.plan);
-
         let estimate = match ctx.options.mode {
             JoinEstimateMode::Off => None,
             JoinEstimateMode::HeartbeatUniform => {
+                let scan =
+                    HeartbeatScanEstimate::prepare(ctx.validated_plan, ctx.table_info, deadline)?;
                 let now_millis = time_util::current_time_millis();
                 let mut estimates = Vec::with_capacity(ctx.regions.len());
                 for (peer_id, (_peer, peer_regions)) in peer_batches {
-                    for region_id in peer_regions {
+                    for region in peer_regions {
                         if Instant::now() >= deadline {
                             return None;
                         }
-                        let entry = self.region_stat_cache.get(peer_id, region_id)?;
-                        let rows = estimate_heartbeat_uniform_rows(
+                        let entry = self.region_stat_cache.get(peer_id, region.id)?;
+                        let rows = scan.estimate_rows(
                             &entry,
+                            partition_expr_version(Some(&region.partition_expr)),
                             now_millis,
                             ctx.options.max_heartbeat_stat_age,
-                            ctx.table_info,
-                            ctx.plan,
                         )?;
-                        estimates.push((region_id, Some(rows)));
+                        estimates.push((region.id, Some(rows)));
                     }
                 }
-                merge_all_or_nothing_region_estimates(ctx.regions, estimates, per_region_cap)
+                merge_all_or_nothing_region_estimates(ctx.regions, estimates, None)
             }
             JoinEstimateMode::BatchedRpc => {
                 let column_bindings = scan_column_bindings(ctx.table_info, deadline)?;
@@ -379,7 +378,10 @@ impl FrontendRegionQueryHandler {
                                     table_id,
                                     table_schema,
                                     column_bindings,
-                                    region_ids: peer_regions,
+                                    region_ids: peer_regions
+                                        .into_iter()
+                                        .map(|region| region.id)
+                                        .collect(),
                                     plan: plan_arc,
                                     deadline,
                                     max_work_units: Some(max_work_units),
@@ -397,7 +399,7 @@ impl FrontendRegionQueryHandler {
                 merge_all_or_nothing_region_estimates(
                     ctx.regions,
                     responses.into_iter().flatten(),
-                    per_region_cap,
+                    ctx.validated_plan.per_region_limit,
                 )
             }
         };
@@ -457,14 +459,24 @@ mod tests {
     use common_meta::node_manager::{
         Datanode, DatanodeManager, DatanodeRef, FlownodeManager, FlownodeRef,
     };
-    use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::rpc::router::RegionRoute;
     use common_procedure::ProcedureInfo;
+    use common_query::request::{ValidatedScanSubplan, validate_scan_estimate_plan};
     use common_recordbatch::SendableRecordBatchStream;
-    use datafusion_expr::LogicalPlanBuilder;
+    use common_time::Timestamp;
+    use datafusion_expr::{LogicalPlanBuilder, LogicalTableSource};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, Schema};
+    use datatypes::value::Value;
+    use partition::expr::{PartitionExpr, RestrictedOp, col};
     use partition::manager::PartitionRuleManager;
     use query::options::JoinEstimateOptions;
     use session::context::QueryContext;
-    use table::metadata::{TableInfoBuilder, TableMeta};
+    use store_api::mito_engine_options::APPEND_MODE_KEY;
+    use store_api::region_engine::RegionStatistic;
+    use store_api::storage::RegionId;
+    use table::metadata::{TableInfoBuilder, TableMeta, TableMetaBuilder};
+    use table::requests::TableOptions;
     use tokio::sync::Semaphore;
 
     use super::*;
@@ -544,6 +556,10 @@ mod tests {
             ..Default::default()
         }]);
         let plan = LogicalPlanBuilder::empty(false).build().unwrap();
+        let validated_plan = ValidatedScanSubplan {
+            filters: Vec::new(),
+            per_region_limit: None,
+        };
         let query_ctx = QueryContext::arc();
         let semaphore = Arc::new(Semaphore::new(1));
         let options = JoinEstimateOptions::with_mode(JoinEstimateMode::BatchedRpc);
@@ -556,6 +572,7 @@ mod tests {
                 table_info: &info,
                 regions: &[region],
                 plan: &plan,
+                validated_plan: &validated_plan,
                 query_ctx: &query_ctx,
                 deadline: Instant::now() + Duration::from_millis(40),
                 peer_semaphore: &semaphore,
@@ -564,6 +581,114 @@ mod tests {
         assert_eq!(estimate, None);
         assert!(node_manager.started.load(Ordering::Relaxed));
         assert!(!node_manager.completed.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_estimate_rejects_old_partition_samples() {
+        let backend = Arc::new(MemoryKvBackend::new());
+        let caches = cache::build_datanode_layered_cache_registry(backend.clone());
+        let partition_manager = Arc::new(PartitionRuleManager::new(
+            backend,
+            caches.get().unwrap(),
+            caches.get().unwrap(),
+        ));
+        let node_manager = Arc::new(SlowLookup::default());
+        let handler = FrontendRegionQueryHandler::arc(partition_manager, node_manager.clone());
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("device_id", ConcreteDataType::int64_datatype(), false),
+            ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+        ]));
+        let mut table_options = TableOptions::default();
+        table_options
+            .extra_options
+            .insert(APPEND_MODE_KEY.to_string(), "true".to_string());
+        let info = TableInfoBuilder::new(
+            "events",
+            TableMetaBuilder::empty()
+                .schema(schema.clone())
+                .engine("mito")
+                .options(table_options)
+                .build()
+                .unwrap(),
+        )
+        .table_id(1024)
+        .build()
+        .unwrap();
+        let plan = LogicalPlanBuilder::scan(
+            "events",
+            Arc::new(LogicalTableSource::new(schema.arrow_schema().clone())),
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (validated_plan, _) = validate_scan_estimate_plan(&plan, deadline, |_| {}).unwrap();
+        let query_ctx = QueryContext::arc();
+        let semaphore = Arc::new(Semaphore::new(1));
+        let options = JoinEstimateOptions::with_mode(JoinEstimateMode::HeartbeatUniform);
+        let split_expr =
+            PartitionExpr::new(col("device_id"), RestrictedOp::Lt, Value::Int64(10).into())
+                .as_json_str()
+                .unwrap();
+        let split_version = partition_expr_version(Some(&split_expr));
+        let region = RegionId::new(info.table_id(), 0);
+
+        // Repartition reuses the peer and region ID and changes only the route first.
+        for (route_expr, sample_version, rows, expected) in [
+            ("", Some(0), 10_000, Some(10_000)),
+            (split_expr.as_str(), Some(0), 10_000, None),
+            (split_expr.as_str(), Some(split_version), 1_000, Some(1_000)),
+            ("", None, 10_000, None),
+        ] {
+            handler.region_stat_cache.upsert_region_statistic(
+                1,
+                region,
+                "mito",
+                0,
+                &RegionStatistic {
+                    num_rows: rows,
+                    has_complete_row_count: true,
+                    partition_expr_version: sample_version,
+                    min_timestamp: Some(Timestamp::new_millisecond(0)),
+                    max_timestamp: Some(Timestamp::new_millisecond(99)),
+                    ..Default::default()
+                },
+            );
+            let route = PhysicalTableRouteValue::new(vec![RegionRoute {
+                region: Region {
+                    id: region,
+                    partition_expr: route_expr.to_string(),
+                    ..Default::default()
+                },
+                leader_peer: Some(Peer::empty(1)),
+                ..Default::default()
+            }]);
+            let estimate = handler
+                .estimate_region_scan_rows(RegionScanEstimateContext {
+                    options: &options,
+                    read_preference: ReadPreference::Leader,
+                    physical_table_route: &route,
+                    table_info: &info,
+                    regions: &[region],
+                    plan: &plan,
+                    validated_plan: &validated_plan,
+                    query_ctx: &query_ctx,
+                    deadline,
+                    peer_semaphore: &semaphore,
+                })
+                .await;
+            assert_eq!(
+                estimate, expected,
+                "route {route_expr:?}, sample {sample_version:?}"
+            );
+        }
+        assert!(!node_manager.started.load(Ordering::Relaxed));
     }
 
     struct SlowStatSource(Stat);

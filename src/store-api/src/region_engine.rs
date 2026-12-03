@@ -901,6 +901,9 @@ pub struct RegionStatistic {
     /// Whether `num_rows` covers all visible SSTs and memtables, including a confirmed empty region.
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub has_complete_row_count: bool,
+    /// Partition expression version of the sampled region view. `None` means unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_expr_version: Option<u64>,
     /// The size of memtable in bytes.
     pub memtable_size: u64,
     /// The size of WAL in bytes.

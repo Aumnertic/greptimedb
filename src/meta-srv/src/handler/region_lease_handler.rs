@@ -187,6 +187,7 @@ mod test {
             engine: String::new(),
             num_rows: 0,
             has_complete_row_count: false,
+            partition_expr_version: None,
             memtable_size: 0,
             manifest_size: 0,
             sst_size: 0,

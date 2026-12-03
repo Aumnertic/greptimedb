@@ -288,6 +288,7 @@ mod tests {
             role: RegionRole::Leader,
             num_rows: 1000,
             has_complete_row_count: false,
+            partition_expr_version: None,
             memtable_size: 512,
             manifest_size: 256,
             sst_size: 2048,

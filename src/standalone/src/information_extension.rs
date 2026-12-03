@@ -130,6 +130,7 @@ impl InformationExtension for StandaloneInformationExtension {
                     role: RegionRole::from(stat.role).into(),
                     num_rows: region_stat.num_rows,
                     has_complete_row_count: region_stat.has_complete_row_count,
+                    partition_expr_version: region_stat.partition_expr_version,
                     memtable_size: region_stat.memtable_size,
                     manifest_size: region_stat.manifest_size,
                     sst_size: region_stat.sst_size,

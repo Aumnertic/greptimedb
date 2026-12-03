@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use common_query::logical_plan::SubstraitPlanDecoderRef;
 use common_telemetry::tracing_context::TracingContext;
@@ -75,6 +76,15 @@ impl QueryEngineContext {
             self.state.clone(),
             &self.query_ctx,
         )?))
+    }
+
+    /// Creates a scan estimate decoder that resolves tables only through the request catalog.
+    pub fn new_scan_estimate_plan_decoder(
+        &self,
+        deadline: Instant,
+    ) -> crate::error::Result<SubstraitPlanDecoderRef> {
+        let decoder = DefaultPlanDecoder::new(self.state.clone(), &self.query_ctx)?;
+        Ok(Arc::new(decoder.for_scan_estimate(deadline)))
     }
 
     /// Mock an engine context for unit tests.
